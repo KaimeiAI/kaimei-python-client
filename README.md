@@ -836,9 +836,9 @@ and save its record, draft and approve reason tables, and change nothing else.
 | `client.projects` | `/v1/projects` (`include="summary"`, `overview(project)`) |
 | `client.health()` | `/health` |
 
-Errors raise `kaimei.KaimeiError` subclasses (`AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, …) and expose `.code`, `.type`, and `.status_code`. `PermissionError` remains an alias of `PermissionDeniedError`.
+Errors raise `kaimei.KaimeiError` subclasses (`AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `RateLimitError`, …) and expose `.code`, `.type`, `.status_code`, `.request_id` (quote it when asking for help) and `.retry_after` (seconds the API asked you to wait, when it said). `PermissionError` remains an alias of `PermissionDeniedError`.
 
-429 responses are retried (honouring `Retry-After`). GET requests also retry 502/503/504. Default timeout is 120 seconds.
+429 responses are retried after the `Retry-After` the API sends, when it asks for 30 seconds or less; past that the call raises `RateLimitError` at once, with `.retry_after`, so it never holds your thread for long. GET requests also retry 502/503/504, and a request that never reached the server is retried whatever its method. Waits between attempts are jittered and add up to at most `max_retry_wait` (60 seconds) per call. A connection must open within `connect_timeout` (10 seconds); a response may take up to `timeout` (120 seconds), or pass an `httpx.Timeout`.
 
 ## License
 

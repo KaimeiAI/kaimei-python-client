@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Mapping, Optional
 
 
 class KaimeiError(Exception):
@@ -17,6 +17,8 @@ class KaimeiError(Exception):
         param: Optional[str] = None,
         status_code: Optional[int] = None,
         details: Optional[Dict[str, Any]] = None,
+        request_id: Optional[str] = None,
+        retry_after: Optional[float] = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -25,6 +27,10 @@ class KaimeiError(Exception):
         self.param = param
         self.status_code = status_code
         self.details = details or {}
+        #: The API's ``X-Request-Id`` for the request, to quote when asking for help with it.
+        self.request_id = request_id
+        #: Seconds the API asked the caller to wait before trying again (``Retry-After``), when it said.
+        self.retry_after = retry_after
 
     def __str__(self) -> str:
         parts = [self.message]
@@ -62,7 +68,7 @@ class APIStatusError(KaimeiError):
     """Any other non-2xx response from the API."""
 
 
-def error_from_response(status_code: int, body: Any) -> KaimeiError:
+def error_from_response(status_code: int, body: Any, headers: Optional[Mapping[str, str]] = None) -> KaimeiError:
     payload = body if isinstance(body, dict) else {}
     raw_err = payload.get("error")
     err: Dict[str, Any] = raw_err if isinstance(raw_err, dict) else {}
@@ -73,6 +79,8 @@ def error_from_response(status_code: int, body: Any) -> KaimeiError:
         "param": err.get("param"),
         "status_code": status_code,
         "details": err.get("details") or {},
+        "request_id": (headers or {}).get("X-Request-Id"),
+        "retry_after": _seconds((headers or {}).get("Retry-After")),
     }
     if status_code == 401 or err.get("type") == "authentication_error":
         return AuthenticationError(message, **kwargs)
@@ -83,3 +91,10 @@ def error_from_response(status_code: int, body: Any) -> KaimeiError:
     if status_code == 429 or err.get("type") == "rate_limit_error":
         return RateLimitError(message, **kwargs)
     return APIStatusError(message, **kwargs)
+
+
+def _seconds(value: Optional[str]) -> Optional[float]:
+    try:
+        return max(float(value), 0.0) if value is not None else None
+    except ValueError:
+        return None

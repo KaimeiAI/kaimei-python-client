@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import random
 import time
-from typing import Any, Dict, Mapping, Optional, Set
+from typing import Any, Dict, Mapping, Optional, Set, Union
 from urllib.parse import urlencode
 
 import httpx
@@ -13,6 +14,15 @@ from .errors import APIConnectionError, error_from_response
 
 DEFAULT_BASE_URL = "https://api.kaimei.ai"
 DEFAULT_TIMEOUT = 120.0
+#: Seconds to open a connection. A host that does not answer fails in this long, not after the whole timeout: one
+#: timeout covering both made each call against an unreachable host block for about 8 minutes across its retries.
+DEFAULT_CONNECT_TIMEOUT = 10.0
+#: The longest the API may ask a call to wait (Retry-After) for the call still to wait and retry. An hourly rate
+#: limit can ask for most of an hour; past this the call raises RateLimitError at once, carrying ``retry_after``,
+#: instead of holding the caller's thread (it used to sleep 30 s three times, then raise anyway).
+MAX_RETRY_AFTER = 30.0
+#: The most one call spends waiting between its attempts in all, whatever ``max_retries`` allows.
+MAX_RETRY_WAIT = 60.0
 RETRYABLE_STATUS: Set[int] = {429, 502, 503, 504}
 IDEMPOTENT_METHODS = {"GET", "HEAD", "OPTIONS"}
 #: Failures that happen before a request reaches the server, so any method can be retried.
@@ -25,14 +35,20 @@ class Transport:
         *,
         api_key: Optional[str],
         base_url: str,
-        timeout: float,
+        timeout: Union[float, httpx.Timeout],
         user_agent: str,
         extra_headers: Optional[Mapping[str, str]] = None,
         max_retries: int = 3,
+        connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+        max_retry_wait: float = MAX_RETRY_WAIT,
     ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.max_retries = max(0, int(max_retries))
+        self.max_retry_wait = max(0.0, float(max_retry_wait))
+        if not isinstance(timeout, httpx.Timeout):
+            # The read stays as long as asked (an analysis, a large upload); opening the connection does not.
+            timeout = httpx.Timeout(float(timeout), connect=min(float(connect_timeout), float(timeout)))
         headers = {
             "Accept": "application/json",
             "User-Agent": user_agent,
@@ -70,6 +86,7 @@ class Transport:
         if raw:
             headers = {**(headers or {}), "Accept": "application/octet-stream"}
         last_error: Optional[Exception] = None
+        waited = 0.0
         for attempt in range(self.max_retries + 1):
             try:
                 response = self._client.request(
@@ -89,9 +106,11 @@ class Transport:
                         f"No response from Kaimei at {self.base_url}: {exc}. The {verb} was not retried "
                         "because the server may already have applied it."
                     ) from exc
-                if attempt >= self.max_retries:
+                delay = _backoff(attempt)
+                if attempt >= self.max_retries or waited + delay > self.max_retry_wait:
                     raise APIConnectionError(f"Could not reach Kaimei at {self.base_url}: {exc}") from exc
-                time.sleep(_backoff(attempt))
+                time.sleep(delay)
+                waited += delay
                 continue
 
             if raw and 200 <= response.status_code < 300:
@@ -101,9 +120,12 @@ class Transport:
             if 200 <= response.status_code < 300:
                 return _empty_or_decode(response)
             if _should_retry(verb, response.status_code) and attempt < self.max_retries:
-                time.sleep(_retry_delay(response, attempt))
-                continue
-            raise error_from_response(response.status_code, _decode(response))
+                pause = _retry_delay(response, attempt)
+                if pause is not None and waited + pause <= self.max_retry_wait:
+                    time.sleep(pause)
+                    waited += pause
+                    continue
+            raise error_from_response(response.status_code, _decode(response), response.headers)
 
         raise APIConnectionError(f"Could not reach Kaimei at {self.base_url}: {last_error}")
 
@@ -180,18 +202,24 @@ def _should_retry(method: str, status_code: int) -> bool:
     return method in IDEMPOTENT_METHODS and status_code in RETRYABLE_STATUS
 
 
-def _retry_delay(response: httpx.Response, attempt: int) -> float:
+def _retry_delay(response: httpx.Response, attempt: int) -> Optional[float]:
+    """How long to wait before trying again, or ``None`` when the API asks for longer than is worth blocking for."""
     header = response.headers.get("Retry-After")
     if header:
         try:
-            return min(max(float(header), 0.0), 30.0)
+            asked = max(float(header), 0.0)
         except ValueError:
-            pass
+            return _backoff(attempt)
+        if asked > MAX_RETRY_AFTER:
+            return None
+        # A little later than asked, and not in step with every other client the same limit stopped.
+        return asked + random.uniform(0.0, min(1.0, 0.1 * asked + 0.1))
     return _backoff(attempt)
 
 
 def _backoff(attempt: int) -> float:
-    return min(0.5 * (2**attempt), 8.0)
+    """Full jitter: anywhere up to the doubling cap, so clients an outage stopped together do not retry together."""
+    return random.uniform(0.0, min(0.5 * (2**attempt), 8.0))
 
 
 def _decode(response: httpx.Response) -> Any:
