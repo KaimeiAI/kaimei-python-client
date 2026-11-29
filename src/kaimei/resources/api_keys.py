@@ -16,7 +16,10 @@ class APIKeys(Resource):
         environment: str = "live",
         scopes: Optional[Iterable[str]] = None,
         expires_in_days: Optional[int] = None,
+        service: Optional[bool] = None,
     ):
+        """Make an API key. ``service=True`` makes a key of the workspace (owner or admin only): it keeps working
+        when the person who made it leaves or is disabled, for a production service."""
         return self._post(
             "/v1/api-keys",
             compact(
@@ -25,9 +28,17 @@ class APIKeys(Resource):
                     "environment": environment,
                     "scopes": list(scopes) if scopes is not None else None,
                     "expires_in_days": expires_in_days,
+                    "service": service,
                 }
             ),
         )
+
+    def rotate(self, key_id: str, *, overlap_hours: Optional[int] = None, expires_in_days: Optional[int] = None):
+        """Replace a key: a new one with its name, scopes and kind, and the old one stops after ``overlap_hours``
+        (24 by default, 0 for at once, at most 168). The new ``secret`` is in the answer, once, and ``previous`` is
+        the old key with the time it stops."""
+        body = compact({"overlap_hours": overlap_hours, "expires_in_days": expires_in_days})
+        return self._post(f"/v1/api-keys/{key_id}/rotate", body or None)
 
     def revoke(self, key_id: str):
         return self._delete(f"/v1/api-keys/{key_id}")

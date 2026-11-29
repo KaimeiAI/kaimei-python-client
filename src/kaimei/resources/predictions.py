@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Union
 from urllib.parse import quote
 
+from .._http import new_idempotency_key
 from .._objects import APIObject, wrap
 from ._base import Page, Resource, compact
 
@@ -21,8 +23,11 @@ class Predictions(Resource):
         latency_ms: Optional[float] = None,
         metadata: Optional[Mapping[str, Any]] = None,
         actual: Any = None,
+        idempotency_key: Optional[str] = None,
         **extra: Any,
     ):
+        """Log one prediction. Sent with an Idempotency-Key (``idempotency_key``, or one made for the call), so a
+        retry after a timeout logs it once."""
         body = {
             "model": model,
             "input": dict(input),
@@ -33,10 +38,23 @@ class Predictions(Resource):
             "actual": actual,
         }
         body.update(extra)
-        return self._post("/v1/predictions", compact(body))
+        return self._post("/v1/predictions", compact(body), idempotency_key=idempotency_key or new_idempotency_key())
 
-    def create_batch(self, *, model: str, items: Sequence[Mapping[str, Any]]):
-        return self._post("/v1/predictions/batch", {"model": model, "items": [dict(i) for i in items]})
+    def create_batch(
+        self,
+        *,
+        model: str,
+        items: Sequence[Mapping[str, Any]],
+        on_conflict: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ):
+        """Log up to 1,000 predictions in one request.
+
+        ``on_conflict="skip"`` leaves out the items whose ``prediction_id`` is already logged, listed in ``skipped``,
+        instead of refusing the batch: a batch sent again logs only what the first one did not.
+        """
+        body = compact({"model": model, "items": [dict(i) for i in items], "on_conflict": on_conflict})
+        return self._post("/v1/predictions/batch", body, idempotency_key=idempotency_key or new_idempotency_key())
 
     def log_actual(self, prediction_id: str, actual: Any, *, model: Optional[str] = None) -> APIObject:
         """Record what really happened for one logged prediction. ``None`` clears it."""
@@ -63,7 +81,9 @@ class Predictions(Resource):
         total: Dict[str, Any] = {"object": "actuals", "updated": 0, "cleared": 0, "not_found": []}
         for start in range(0, len(items), ACTUALS_PER_REQUEST):
             body = compact({"model": model, "items": items[start : start + ACTUALS_PER_REQUEST]})
-            done = self._client._request("POST", "/v1/predictions/actuals", json_body=body)
+            done = self._client._request(
+                "POST", "/v1/predictions/actuals", json_body=body, idempotency_key=new_idempotency_key()
+            )
             total["updated"] += int(done.get("updated") or 0)
             total["cleared"] += int(done.get("cleared") or 0)
             total["not_found"].extend(done.get("not_found") or [])
@@ -81,8 +101,21 @@ class Predictions(Resource):
         has_actual: Optional[bool] = None,
         limit: int = 50,
         offset: int = 0,
+        cursor: Optional[str] = None,
+        since: Optional[Union[str, datetime]] = None,
+        until: Optional[Union[str, datetime]] = None,
     ) -> Page:
-        params: Dict[str, Any] = {"model": model, "source": source, "limit": limit, "offset": offset}
+        """A page of predictions, newest first. ``since`` / ``until`` keep those logged in that window; ``cursor``
+        (a page's ``next_cursor``) starts after that page. :meth:`iterate` follows cursors for you."""
+        params: Dict[str, Any] = {
+            "model": model,
+            "source": source,
+            "limit": limit,
+            "offset": None if cursor else offset,
+            "cursor": cursor,
+            "since": since,
+            "until": until,
+        }
         if has_actual is not None:
             params["has_actual"] = "true" if has_actual else "false"
         return self._page("/v1/predictions", params)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Mapping, Optional, Union
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Union
 
 import httpx
 
@@ -29,7 +29,10 @@ from .resources.projects import Projects
 from .resources.reason_tables import ReasonTables
 from .resources.retention import Retention
 
-__version__ = "0.17.0"
+if TYPE_CHECKING:
+    from .logger import BackgroundLogger
+
+__version__ = "0.18.0"
 
 
 class Kaimei:
@@ -123,5 +126,40 @@ class Kaimei:
         json_body: Any = None,
         content: Optional[bytes] = None,
         raw: bool = False,
+        idempotency_key: Optional[str] = None,
     ) -> Any:
-        return self._transport.request(method, path, params=params, json_body=json_body, content=content, raw=raw)
+        return self._transport.request(
+            method,
+            path,
+            params=params,
+            json_body=json_body,
+            content=content,
+            raw=raw,
+            idempotency_key=idempotency_key,
+        )
+
+    def logger(
+        self,
+        model: str,
+        *,
+        batch_size: int = 500,
+        flush_interval: float = 2.0,
+        max_queue: int = 10_000,
+        sample_rate: float = 1.0,
+    ) -> "BackgroundLogger":
+        """A logger that sends ``model``'s predictions in batches from a thread of its own.
+
+        ``log()`` only puts a prediction in a queue, so serving is never slowed or stopped by Kaimei: when the queue
+        is full or Kaimei can't be reached, predictions are dropped and counted, never raised. See
+        :class:`kaimei.BackgroundLogger`.
+        """
+        from .logger import BackgroundLogger
+
+        return BackgroundLogger(
+            self,
+            model,
+            batch_size=batch_size,
+            flush_interval=flush_interval,
+            max_queue=max_queue,
+            sample_rate=sample_rate,
+        )

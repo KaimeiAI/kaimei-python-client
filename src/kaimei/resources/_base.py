@@ -31,8 +31,10 @@ class Resource:
     def _get(self, path: str, params: Optional[Mapping[str, Any]] = None) -> Any:
         return wrap(self._client._request("GET", path, params=params))
 
-    def _post(self, path: str, body: Optional[Mapping[str, Any]] = None) -> Any:
-        return wrap(self._client._request("POST", path, json_body=body))
+    def _post(
+        self, path: str, body: Optional[Mapping[str, Any]] = None, *, idempotency_key: Optional[str] = None
+    ) -> Any:
+        return wrap(self._client._request("POST", path, json_body=body, idempotency_key=idempotency_key))
 
     def _patch(self, path: str, body: Optional[Mapping[str, Any]] = None) -> Any:
         return wrap(self._client._request("PATCH", path, json_body=body))
@@ -54,6 +56,12 @@ class Resource:
 
         def _next() -> Page:
             nxt = dict(params)
+            if data.get("next_cursor"):
+                # Where the page ended (API 1.9.0): rows logged or deleted meanwhile don't shift the next page, and
+                # a page cut short because its rows were large doesn't make the walk skip the rest.
+                nxt.pop("offset", None)
+                nxt["cursor"] = data["next_cursor"]
+                return self._page(path, nxt)
             items = data.get("data") or []
             nxt["offset"] = int(nxt.get("offset") or 0) + len(items)
             return self._page(path, nxt)

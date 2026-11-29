@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import random
 import time
+import uuid
+from datetime import datetime, timezone
 from typing import Any, Dict, Mapping, Optional, Set, Union
 from urllib.parse import urlencode
 
@@ -27,6 +29,12 @@ RETRYABLE_STATUS: Set[int] = {429, 502, 503, 504}
 IDEMPOTENT_METHODS = {"GET", "HEAD", "OPTIONS"}
 #: Failures that happen before a request reaches the server, so any method can be retried.
 NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+IDEMPOTENCY_HEADER = "Idempotency-Key"
+
+
+def new_idempotency_key() -> str:
+    """A key for one call, sent again with each of its retries so the server applies it once."""
+    return uuid.uuid4().hex
 
 
 class Transport:
@@ -58,6 +66,10 @@ class Transport:
         if extra_headers:
             headers.update(extra_headers)
         self._client = httpx.Client(base_url=self.base_url, timeout=timeout, headers=headers)
+        #: Whether this server has answered with the Idempotency-Key it was sent (Kaimei API 1.9.0 and later). Only
+        #: then is a POST that carries one retried after a timeout: an older server ignores the key and would apply
+        #: the POST again.
+        self.keys_honoured = False
 
     def close(self) -> None:
         self._client.close()
@@ -72,8 +84,13 @@ class Transport:
         content: Optional[bytes] = None,
         raw: bool = False,
         expected: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
     ) -> Any:
-        """Send one request. ``content`` uploads raw bytes; ``raw`` returns the response bytes."""
+        """Send one request. ``content`` uploads raw bytes; ``raw`` returns the response bytes.
+
+        With ``idempotency_key``, a POST is sent with that key, and once this server has shown it honours keys, a
+        POST that timed out or met a 502, 503 or 504 is sent again with it: the server applies it once.
+        """
         query = _clean_params(params)
         url = path if path.startswith("http") else path
         verb = method.upper()
@@ -85,6 +102,8 @@ class Transport:
             headers = {"Content-Type": "application/octet-stream"}
         if raw:
             headers = {**(headers or {}), "Accept": "application/octet-stream"}
+        if idempotency_key:
+            headers = {**(headers or {}), IDEMPOTENCY_HEADER: idempotency_key}
         last_error: Optional[Exception] = None
         waited = 0.0
         for attempt in range(self.max_retries + 1):
@@ -100,8 +119,8 @@ class Transport:
                 last_error = exc
                 # A POST that timed out may still be running on the server; sending it again would
                 # apply it twice (a batch of predictions logged four times). Retry only requests that
-                # are safe to repeat, or that never reached the server.
-                if not (verb in IDEMPOTENT_METHODS or isinstance(exc, NOT_SENT_ERRORS)):
+                # are safe to repeat, that never reached the server, or that carry a key the server honours.
+                if not (verb in IDEMPOTENT_METHODS or isinstance(exc, NOT_SENT_ERRORS) or self._keyed(idempotency_key)):
                     raise APIConnectionError(
                         f"No response from Kaimei at {self.base_url}: {exc}. The {verb} was not retried "
                         "because the server may already have applied it."
@@ -113,13 +132,15 @@ class Transport:
                 waited += delay
                 continue
 
+            if idempotency_key and response.headers.get(IDEMPOTENCY_HEADER) == idempotency_key:
+                self.keys_honoured = True
             if raw and 200 <= response.status_code < 300:
                 return response.content
             if expected is not None and response.status_code == expected:
                 return _empty_or_decode(response)
             if 200 <= response.status_code < 300:
                 return _empty_or_decode(response)
-            if _should_retry(verb, response.status_code) and attempt < self.max_retries:
+            if _should_retry(verb, response, self._keyed(idempotency_key)) and attempt < self.max_retries:
                 pause = _retry_delay(response, attempt)
                 if pause is not None and waited + pause <= self.max_retry_wait:
                     time.sleep(pause)
@@ -128,6 +149,9 @@ class Transport:
             raise error_from_response(response.status_code, _decode(response), response.headers)
 
         raise APIConnectionError(f"Could not reach Kaimei at {self.base_url}: {last_error}")
+
+    def _keyed(self, idempotency_key: Optional[str]) -> bool:
+        return bool(idempotency_key) and self.keys_honoured
 
 
 def encode_json(body: Any) -> bytes:
@@ -196,10 +220,20 @@ def _empty_or_decode(response: httpx.Response) -> Any:
     return _decode(response)
 
 
-def _should_retry(method: str, status_code: int) -> bool:
+def _should_retry(method: str, response: httpx.Response, keyed: bool = False) -> bool:
+    status_code = response.status_code
     if status_code == 429:
         return True
-    return method in IDEMPOTENT_METHODS and status_code in RETRYABLE_STATUS
+    if keyed and status_code == 409:
+        # The first copy of this keyed request is still being handled: its answer comes to a later try.
+        return _error_code(response) == "idempotency_key_in_use"
+    return (method in IDEMPOTENT_METHODS or keyed) and status_code in RETRYABLE_STATUS
+
+
+def _error_code(response: httpx.Response) -> Optional[str]:
+    body = _decode(response)
+    error = body.get("error") if isinstance(body, dict) else None
+    return error.get("code") if isinstance(error, dict) else None
 
 
 def _retry_delay(response: httpx.Response, attempt: int) -> Optional[float]:
@@ -240,6 +274,9 @@ def _clean_params(params: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
             continue
         if isinstance(value, bool):
             cleaned[key] = "true" if value else "false"
+        elif isinstance(value, datetime):
+            # A time without a zone is taken as UTC, as the API takes it.
+            cleaned[key] = value.isoformat() if value.tzinfo else value.replace(tzinfo=timezone.utc).isoformat()
         else:
             cleaned[key] = value
     return cleaned
