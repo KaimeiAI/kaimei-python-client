@@ -13,7 +13,7 @@ never sent twice.
   full queue drops predictions, and `log.stats` counts what was sent, skipped, dropped, sampled out and failed.
   `sample_rate` logs a share of them; `flush()` and `close()` wait for what is queued.
 - **POSTs that log or explain are retried safely** (K3). `predictions.create`, `create_batch`, `log_actuals` and
-  `explanations.create` send an `Idempotency-Key` (made per call, or yours with `idempotency_key=`). Once the API
+  `explanations.create` send an `Idempotency-Key`: one made per call (per request of up to 1,000 for `log_actuals`), or yours with `idempotency_key=` on the other three. Once the API
   has shown it honours keys, one that timed out or met a 502, 503 or 504 is sent again with the same key, and the
   API applies it once. An older API never shows that, so there such a POST is still not retried.
 - `predictions.create_batch(..., on_conflict="skip")`, and `skipped` in its answer.
