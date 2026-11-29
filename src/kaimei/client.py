@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Union
 
-from ._http import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, Transport
+import httpx
+
+from ._http import (
+    DEFAULT_BASE_URL,
+    DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_TIMEOUT,
+    MAX_RETRY_WAIT,
+    Transport,
+)
 from .resources.analyses import Analyses
 from .resources.api_keys import APIKeys
 from .resources.audit_log import AuditLog
@@ -21,7 +29,7 @@ from .resources.projects import Projects
 from .resources.reason_tables import ReasonTables
 from .resources.retention import Retention
 
-__version__ = "0.16.1"
+__version__ = "0.17.0"
 
 
 class Kaimei:
@@ -48,9 +56,11 @@ class Kaimei:
         api_key: Optional[str] = None,
         *,
         base_url: Optional[str] = None,
-        timeout: float = DEFAULT_TIMEOUT,
+        timeout: Union[float, httpx.Timeout] = DEFAULT_TIMEOUT,
         max_retries: int = 3,
         default_headers: Optional[Mapping[str, str]] = None,
+        connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+        max_retry_wait: float = MAX_RETRY_WAIT,
     ) -> None:
         key = api_key if api_key is not None else os.environ.get("KAIMEI_API_KEY")
         url = (base_url or os.environ.get("KAIMEI_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
@@ -61,6 +71,8 @@ class Kaimei:
             max_retries=max_retries,
             user_agent=f"kaimei-python/{__version__}",
             extra_headers=default_headers,
+            connect_timeout=connect_timeout,
+            max_retry_wait=max_retry_wait,
         )
         self.explanations = Explanations(self)
         self.decisions = Decisions(self)

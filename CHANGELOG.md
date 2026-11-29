@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.17.0 — 2026-11-28
+
+For Kaimei API 1.8.0; it works with older APIs too. A call no longer holds its thread for minutes when Kaimei is slow or unreachable.
+
+### Changed
+
+- **Opening a connection times out after 10 seconds** (`connect_timeout`), apart from the 120 seconds a response may take (`timeout`, which now also takes an `httpx.Timeout`). One timeout covered both, so each call against an unreachable host blocked for about 8 minutes across its retries.
+- **A long `Retry-After` raises at once.** When the API asks to wait more than 30 seconds (an hourly limit asks for up to an hour), the call raises `RateLimitError` with `.retry_after` instead of sleeping 30 seconds three times and then raising anyway.
+- **Waits are jittered and budgeted.** Backoff is random up to its cap, so clients an outage stopped together do not retry together, and one call waits at most `max_retry_wait` (60 seconds) in all.
+
+### Added
+
+- `KaimeiError.request_id`, the API's `X-Request-Id` for the request, and `KaimeiError.retry_after`.
+
 ## 0.16.1 — 2026-11-27
 
 For Kaimei API 1.7.1. Against an older API every call works as it did.
