@@ -65,8 +65,13 @@ class Predictions(Resource):
         actuals: Union[Mapping[str, Any], Sequence[Mapping[str, Any]], Any],
         *,
         model: Optional[str] = None,
+        missing: Optional[str] = None,
     ) -> APIObject:
         """Record real outcomes (ground truth) for logged predictions, in requests of up to 1,000.
+
+        ``missing="hold"`` keeps an outcome whose prediction isn't logged yet (one still in a background logger's
+        queue, say) for a week, and applies it when the prediction arrives; those ids come back in ``held``.
+        Otherwise, and against an API before 1.10.0, they come back in ``not_found``.
 
         ``actuals`` is ``{prediction_id: outcome}`` (a dict or a pandas Series indexed by id), a list of
         ``{"prediction_id": ..., "actual": ...}``, or a DataFrame with those two columns. An outcome is a class name or position, ``True`` / ``False``
@@ -79,14 +84,18 @@ class Predictions(Resource):
         if not items:
             raise ValueError("No outcomes to log.")
         total: Dict[str, Any] = {"object": "actuals", "updated": 0, "cleared": 0, "not_found": []}
+        if missing is not None:
+            total["held"] = []
         for start in range(0, len(items), ACTUALS_PER_REQUEST):
-            body = compact({"model": model, "items": items[start : start + ACTUALS_PER_REQUEST]})
+            body = compact({"model": model, "items": items[start : start + ACTUALS_PER_REQUEST], "missing": missing})
             done = self._client._request(
                 "POST", "/v1/predictions/actuals", json_body=body, idempotency_key=new_idempotency_key()
             )
             total["updated"] += int(done.get("updated") or 0)
             total["cleared"] += int(done.get("cleared") or 0)
             total["not_found"].extend(done.get("not_found") or [])
+            if missing is not None:
+                total["held"].extend(done.get("held") or [])
         return wrap(total)
 
     def retrieve(self, prediction_id: str) -> APIObject:

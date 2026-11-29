@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.19.0 — 2026-11-29
+
+For Kaimei API 1.10.0. Against an older API every call works as it did; the new ones answer 404 there.
+
+### Added
+
+- `predictions.log_actuals(..., missing="hold")` keeps an outcome whose prediction isn't logged yet, such as one
+  still in a background logger's queue, and applies it when the prediction arrives. Those ids come back in `held`.
+- `explanations.create_batch(model=..., items=[...])`: up to 100 explanations of one model in a request (25 when
+  Kaimei computes them), with refused items in `errors`.
+- `api_keys.update(key_id, name=..., scopes=[...])` renames a key or changes its scopes.
+- `analyses.create` sends an Idempotency-Key, so a retried call starts the analysis once.
+
 ## 0.18.0 — 2026-11-28
 
 For Kaimei API 1.9.0: logging at production volume. Against an older API every call works as it did, and a POST is

@@ -3,13 +3,24 @@ from __future__ import annotations
 import time
 from typing import Any, Iterator, Mapping, Optional
 
+from .._http import new_idempotency_key
 from ..errors import APIStatusError
 from ._base import Page, Resource, compact
 
 
 class Analyses(Resource):
-    def create(self, *, model: str, type: str = "full", options: Optional[Mapping[str, Any]] = None):
-        return self._post("/v1/analyses", compact({"model": model, "type": type, "options": dict(options) if options else None}))
+    def create(
+        self,
+        *,
+        model: str,
+        type: str = "full",
+        options: Optional[Mapping[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
+    ):
+        """Start an analysis. Sent with an Idempotency-Key (yours, or one made for the call), so a retry after a
+        timeout gets the analysis already started back instead of a second one (Kaimei API 1.10.0)."""
+        body = compact({"model": model, "type": type, "options": dict(options) if options else None})
+        return self._post("/v1/analyses", body, idempotency_key=idempotency_key or new_idempotency_key())
 
     def retrieve(self, analysis_id: str):
         return self._get(f"/v1/analyses/{analysis_id}")
