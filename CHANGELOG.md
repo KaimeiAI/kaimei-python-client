@@ -2,7 +2,7 @@
 
 ## 0.19.0 — 2026-11-29
 
-For Kaimei API 1.10.0. Against an older API every call works as it did; the new ones answer 404 there.
+For Kaimei API 1.10.0. Against an older API every call works as it did; the new ones answer 404 or 405 there.
 
 ### Added
 
@@ -11,7 +11,9 @@ For Kaimei API 1.10.0. Against an older API every call works as it did; the new 
 - `explanations.create_batch(model=..., items=[...])`: up to 100 explanations of one model in a request (25 when
   Kaimei computes them), with refused items in `errors`.
 - `api_keys.update(key_id, name=..., scopes=[...])` renames a key or changes its scopes.
-- `analyses.create` sends an Idempotency-Key, so a retried call starts the analysis once.
+- `analyses.create` sends an Idempotency-Key, so a retried call starts the analysis once. A keyed POST is now
+  retried only on a route that has itself echoed a key, so against API 1.9.0, which takes keys on logging but not
+  on analyses, a timed-out `analyses.create` is still never sent twice.
 
 ## 0.18.0 — 2026-11-28
 

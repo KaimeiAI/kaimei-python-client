@@ -56,3 +56,27 @@ def test_a_batch_of_explanations_and_a_key_edit_and_a_keyed_analysis() -> None:
     assert (m2, p2, b2, k2) == ("PATCH", "/v1/api-keys/key_1", {"name": "ci", "scopes": ["read"]}, None)
     assert (m3, p3) == ("POST", "/v1/analyses") and b3 == {"model": "m", "type": "performance"} and k3
     client.close()
+
+
+def test_a_key_honoured_on_one_route_does_not_make_another_retried() -> None:
+    """API 1.9.0 echoes keys on logging, not on analyses: a timed-out analysis must not be sent again."""
+    import pytest
+
+    from kaimei import APIConnectionError
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path == "/v1/analyses":
+            raise httpx.ReadTimeout("slow")
+        key = request.headers["Idempotency-Key"]
+        return httpx.Response(200, json={"object": "list", "data": [], "count": 0}, headers={"Idempotency-Key": key})
+
+    client = _answering(handler)
+    client.predictions.create_batch(model="m", items=[{"input": {"x": 1}}])
+    assert client._transport.keys_honoured_on == {"/v1/predictions/batch"}
+    with pytest.raises(APIConnectionError, match="not retried"):
+        client.analyses.create(model="m")
+    assert calls == ["/v1/predictions/batch", "/v1/analyses"]
+    client.close()

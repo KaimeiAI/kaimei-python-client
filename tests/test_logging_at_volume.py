@@ -116,7 +116,7 @@ def test_a_keyed_post_waits_for_its_first_copy_and_through_a_gateway_error(slept
         return reply
 
     client = _answering(handler, max_retries=3)
-    client._transport.keys_honoured = True
+    client._transport.keys_honoured_on.add("/v1/explanations")
     explanation = client.explanations.create(model="m", input={"x": 1}, idempotency_key="mine-1")
     assert explanation.id == "exp_1" and sent == ["mine-1"] * 3 and len(slept) == 2
     client.close()
