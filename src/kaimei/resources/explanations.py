@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Iterator, Mapping, Optional, Sequence
+from datetime import datetime
+from typing import Any, Dict, Iterator, Mapping, Optional, Sequence, Union
 
+from .._http import new_idempotency_key
 from .._objects import APIObject, wrap
 from ._base import Page, Resource, compact
 
@@ -21,9 +23,13 @@ class Explanations(Resource):
         output: Any = None,
         base_value: Optional[float] = None,
         metadata: Optional[Mapping[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
         **extra: Any,
     ):
         """Create an explanation.
+
+        Sent with an Idempotency-Key (``idempotency_key``, or one made for the call), so a retry after a timeout
+        gets the explanation already made back instead of a second one.
 
         ``method`` is ``shap`` (KernelSHAP), ``shapley`` (permutation sampling),
         ``lime`` (tabular features or image patches), ``gradcam`` (image models whose
@@ -49,7 +55,7 @@ class Explanations(Resource):
             "metadata": dict(metadata) if metadata else None,
         }
         body.update(extra)
-        return self._post("/v1/explanations", compact(body))
+        return self._post("/v1/explanations", compact(body), idempotency_key=idempotency_key or new_idempotency_key())
 
     def compare_methods(
         self,
@@ -122,6 +128,9 @@ class Explanations(Resource):
         method: Optional[str] = None,
         limit: int = 20,
         offset: int = 0,
+        cursor: Optional[str] = None,
+        since: Optional[Union[str, datetime]] = None,
+        until: Optional[Union[str, datetime]] = None,
     ) -> Page:
         return self._page(
             "/v1/explanations",
@@ -130,7 +139,10 @@ class Explanations(Resource):
                 "prediction_id": prediction_id,
                 "method": method,
                 "limit": limit,
-                "offset": offset,
+                "offset": None if cursor else offset,
+                "cursor": cursor,
+                "since": since,
+                "until": until,
             },
         )
 

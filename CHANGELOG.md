@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.18.0 — 2026-11-28
+
+For Kaimei API 1.9.0: logging at production volume. Against an older API every call works as it did, and a POST is
+never sent twice.
+
+### Added
+
+- **`client.logger(model)`, a background logger** (K1). `log.log(input, output)` puts a prediction in a bounded
+  queue and returns at once with its id; a daemon thread sends batches of up to 1,000 with `on_conflict="skip"`,
+  retries them through rate limits and outages, and sends what is left when the process exits. It never raises: a
+  full queue drops predictions, and `log.stats` counts what was sent, skipped, dropped, sampled out and failed.
+  `sample_rate` logs a share of them; `flush()` and `close()` wait for what is queued.
+- **POSTs that log or explain are retried safely** (K3). `predictions.create`, `create_batch`, `log_actuals` and
+  `explanations.create` send an `Idempotency-Key` (made per call, or yours with `idempotency_key=`). Once the API
+  has shown it honours keys, one that timed out or met a 502, 503 or 504 is sent again with the same key, and the
+  API applies it once. An older API never shows that, so there such a POST is still not retried.
+- `predictions.create_batch(..., on_conflict="skip")`, and `skipped` in its answer.
+- `cursor`, `since` and `until` on `predictions.list` and `explanations.list` (`since` and `until` take a
+  `datetime`; one without a zone is UTC). `iterate()` follows `next_cursor` when the API gives one, so a long read
+  neither repeats nor skips rows while others are logged.
+- `api_keys.create(..., service=True)` for a key of the workspace, and `api_keys.rotate(key_id, overlap_hours=24)`.
+
 ## 0.17.0 — 2026-11-28
 
 For Kaimei API 1.8.0; it works with older APIs too. A call no longer holds its thread for minutes when Kaimei is slow or unreachable.

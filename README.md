@@ -617,6 +617,10 @@ client.models.create(
 # Log a prediction your own stack already made
 client.predictions.create(model="credit-risk-v3", input={...}, output={"score": 0.81})
 
+# In a service: log from a background thread, in batches, without waiting on Kaimei or failing a request
+log = client.logger("credit-risk-v3")
+prediction_id = log.log({...}, {"score": 0.81})   # returns at once; log.stats counts sent and dropped
+
 # Explain one input. method is "shap" (KernelSHAP), "shapley", or "lime".
 client.explanations.create(model="credit-risk-v3", input={...}, method="shap")
 

@@ -31,12 +31,14 @@ from .errors import (
     PermissionError,
     RateLimitError,
 )
+from .logger import BackgroundLogger
 from .structure import Extraction, StructureError, estimator_to_spec, extract_structure
 
 __all__ = [
     "Extraction",
     "extract_structure",
     "Kaimei",
+    "BackgroundLogger",
     "display",
     "display_mode",
     "set_display",
