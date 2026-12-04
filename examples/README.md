@@ -22,7 +22,7 @@ python examples/image_segmentation.py
 
 On Windows set the variables with `set KAIMEI_API_KEY=...`. For the notebooks, `pip install jupyter` and open the `.ipynb` files; they are saved with the outputs of one run.
 
-Each run uploads one model to your workspace. The free plan holds 10 models, so delete the ones you do not want (`client.models.delete(model.id)`).
+Each run uploads one model to your workspace. The free plan holds 3 models, so delete the ones you do not want (`client.models.delete(model.id)`).
 
 ## What you will see
 
