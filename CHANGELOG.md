@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.20.0 — 2026-12-05
+
+For Kaimei API 1.11.0, which makes every sign-in a session that can be signed out and adds two-factor sign-in. API
+keys work exactly as before. Against an older API every call works as it did; the new ones answer 404 there.
+
+### Added
+
+- `auth.verify_mfa(mfa_token=..., code=...)` (or `recovery_code=...`) finishes signing in to an account with
+  two-factor sign-in on. For such an account, `auth.login` returns `mfa_challenge` with an `mfa_token` instead
+  of a session.
+- `auth.sessions()`, `auth.revoke_session(id)` and `auth.revoke_other_sessions()` list and sign out an account's
+  sessions; `auth.mfa()` says whether two-factor sign-in is on.
+
+### Changed
+
+- With API 1.11.0, `auth.logout()` ends the session on the server, so its token stops working at once. A token
+  from `auth.login` on an older API stops working when the API is upgraded: sign in again.
+
 ## 0.19.0 — 2026-11-29
 
 For Kaimei API 1.10.0. Against an older API every call works as it did; the new ones answer 404 or 405 there.

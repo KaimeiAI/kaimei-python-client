@@ -45,11 +45,46 @@ class Auth(Resource):
         return session
 
     def login(self, *, email: str, password: str) -> APIObject:
+        """Sign in. The client then works as this session, which lasts a week unless it is signed out or revoked.
+
+        For an account with two-factor sign-in on (Kaimei API 1.11.0), this returns ``mfa_challenge`` instead, with
+        ``mfa_required`` true: pass its ``mfa_token`` and a code from the authenticator app to :meth:`verify_mfa`.
+        """
         session = self._post("/v1/auth/login", {"email": email, "password": password})
         token = getattr(session, "access_token", None)
         if token:
             self._client.use_token(token)
         return session
+
+    def verify_mfa(
+        self, *, mfa_token: str, code: Optional[str] = None, recovery_code: Optional[str] = None
+    ) -> APIObject:
+        """Finish signing in with a second factor: six digits from the authenticator app, or one of the recovery
+        codes (each works once). ``mfa_token`` comes from :meth:`login` and lasts five minutes."""
+        session = self._post(
+            "/v1/auth/mfa/verify", compact({"mfa_token": mfa_token, "code": code, "recovery_code": recovery_code})
+        )
+        token = getattr(session, "access_token", None)
+        if token:
+            self._client.use_token(token)
+        return session
+
+    def sessions(self) -> APIObject:
+        """Your signed-in sessions (Kaimei API 1.11.0): the console's and every client's, with ``current`` marking
+        this one."""
+        return self._get("/v1/auth/sessions")
+
+    def revoke_session(self, session_id: str) -> Any:
+        """Sign out one of your sessions. Its tokens stop working at once."""
+        return self._delete(f"/v1/auth/sessions/{session_id}")
+
+    def revoke_other_sessions(self) -> APIObject:
+        """Sign out every session but this one."""
+        return self._post("/v1/auth/sessions/revoke-others", {})
+
+    def mfa(self) -> APIObject:
+        """Whether two-factor sign-in is on, how many recovery codes are left, and which organizations require it."""
+        return self._get("/v1/auth/mfa")
 
     def verify_email(self, *, token: str) -> APIObject:
         session = self._post("/v1/auth/verify-email", {"token": token})
@@ -105,4 +140,5 @@ class Auth(Resource):
         return self._patch("/v1/auth/me", compact(fields))
 
     def logout(self) -> Any:
+        """End this session. From Kaimei API 1.11.0 its token stops working at once."""
         return self._post("/v1/auth/logout", {})
