@@ -87,7 +87,11 @@ class APIObject(Mapping[str, Any]):
 
 
 class Page(APIObject):
-    """A paginated list: ``page.data``, ``page.total``, ``page.has_more``."""
+    """A paginated list: ``page.data``, ``page.total``, ``page.has_more``.
+
+    ``page.total_capped`` is true when ``total`` is a lower bound: for a filter the API keeps no counts for (a
+    prediction's source, an explanation's method, a decision search), it counts up to 10,000 matches (API 1.12.0).
+    """
 
     def __init__(self, data: Dict[str, Any], *, _next: Optional[Callable[[], "Page"]] = None) -> None:
         super().__init__(data)

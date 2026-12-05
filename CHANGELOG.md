@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.21.0 — 2026-12-06
+
+For Kaimei API 1.12.0, whose lists, totals and histories stay fast at hundreds of millions of predictions.
+
+### Changed
+
+- A list shown in a notebook says "10,000+" when the API counted only that far (`page.total_capped`, which every
+  page now documents). Against an older API, `total_capped` is absent and nothing changes.
+- `decisions.list(q=...)` documents that API 1.12.0 matches ids that start with the text.
+
 ## 0.20.0 — 2026-12-05
 
 For Kaimei API 1.11.0, which makes every sign-in a session that can be signed out and adds two-factor sign-in. API

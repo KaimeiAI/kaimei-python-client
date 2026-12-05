@@ -2394,13 +2394,16 @@ def _page(data: Mapping[str, Any]) -> str:
     total_n = int(total) if isinstance(total, (int, float)) and not isinstance(total, bool) else len(items)
     offset = int(data.get("offset") or 0)
     noun = kind.replace("_", " ")
-    plural = noun if total_n == 1 else noun + "s"
-    out = [_head("List", None, f"{total_n:,} {plural}")]
+    capped = data.get("total_capped") is True
+    plural = noun if total_n == 1 and not capped else noun + "s"
+    # Past 10,000 matches of some filters the API stops counting and says so (API 1.12.0).
+    counted = f"{total_n:,}{'+' if capped else ''}"
+    out = [_head("List", None, f"{counted} {plural}")]
     if not items:
         out.append('<div class="km-faint" style="margin:4px 0 8px">Nothing on this page.</div>')
     else:
         out.append(_page_table(kind, items))
-    foot = f"{total_n:,} {plural}"
+    foot = f"{counted} {plural}"
     if total_n > len(items):
         foot += f" · showing {offset + 1}–{offset + len(items)}"
     if data.get("has_more"):

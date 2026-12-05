@@ -32,7 +32,7 @@ from .resources.retention import Retention
 if TYPE_CHECKING:
     from .logger import BackgroundLogger
 
-__version__ = "0.20.0"
+__version__ = "0.21.0"
 
 
 class Kaimei:

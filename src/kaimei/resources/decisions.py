@@ -58,7 +58,8 @@ class Decisions(Resource):
     ) -> Page:
         """Logged decisions, newest first, each with whether an explanation is stored for it.
 
-        ``q`` finds decisions whose id contains the text, whatever its case. ``explained=False`` lists the
+        ``q`` finds decisions whose id starts with the text, whatever its case (API 1.12.0; before it, the text
+        anywhere in the id). ``explained=False`` lists the
         decisions that still have no explanation.
         """
         return self._page(
