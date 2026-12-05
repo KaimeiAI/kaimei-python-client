@@ -33,6 +33,12 @@ class APIKeys(Resource):
             ),
         )
 
+    def update(self, key_id: str, *, name: Optional[str] = None, scopes: Optional[Iterable[str]] = None):
+        """Rename a key or change its scopes; its secret stays the same (Kaimei API 1.10.0). ``scopes=[]`` lifts
+        every limit."""
+        body = compact({"name": name, "scopes": list(scopes) if scopes is not None else None})
+        return self._patch(f"/v1/api-keys/{key_id}", body)
+
     def rotate(self, key_id: str, *, overlap_hours: Optional[int] = None, expires_in_days: Optional[int] = None):
         """Replace a key: a new one with its name, scopes and kind, and the old one stops after ``overlap_hours``
         (24 by default, 0 for at once, at most 168). The new ``secret`` is in the answer, once, and ``previous`` is

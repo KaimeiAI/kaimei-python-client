@@ -57,6 +57,21 @@ class Explanations(Resource):
         body.update(extra)
         return self._post("/v1/explanations", compact(body), idempotency_key=idempotency_key or new_idempotency_key())
 
+    def create_batch(
+        self,
+        *,
+        model: str,
+        items: Sequence[Mapping[str, Any]],
+        idempotency_key: Optional[str] = None,
+    ):
+        """Explain or store up to 100 inputs of one model in one request (25 when Kaimei computes the attributions;
+        Kaimei API 1.10.0). Each item takes what :meth:`create` takes but ``model``. Items Kaimei refuses come back in
+        ``errors`` with their ``index``; the rest are in ``data``."""
+        body = {"model": model, "items": [dict(item) for item in items]}
+        return self._post(
+            "/v1/explanations/batch", body, idempotency_key=idempotency_key or new_idempotency_key()
+        )
+
     def compare_methods(
         self,
         model: str,

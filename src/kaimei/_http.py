@@ -66,10 +66,10 @@ class Transport:
         if extra_headers:
             headers.update(extra_headers)
         self._client = httpx.Client(base_url=self.base_url, timeout=timeout, headers=headers)
-        #: Whether this server has answered with the Idempotency-Key it was sent (Kaimei API 1.9.0 and later). Only
-        #: then is a POST that carries one retried after a timeout: an older server ignores the key and would apply
-        #: the POST again.
-        self.keys_honoured = False
+        #: The paths on which this server has answered with the Idempotency-Key it was sent. Only a POST to one of
+        #: them is retried after a timeout: a server ignores the key on a route that doesn't take it (any route
+        #: before 1.9.0, analyses before 1.10.0) and would apply the POST again.
+        self.keys_honoured_on: Set[str] = set()
 
     def close(self) -> None:
         self._client.close()
@@ -120,7 +120,7 @@ class Transport:
                 # A POST that timed out may still be running on the server; sending it again would
                 # apply it twice (a batch of predictions logged four times). Retry only requests that
                 # are safe to repeat, that never reached the server, or that carry a key the server honours.
-                if not (verb in IDEMPOTENT_METHODS or isinstance(exc, NOT_SENT_ERRORS) or self._keyed(idempotency_key)):
+                if not (verb in IDEMPOTENT_METHODS or isinstance(exc, NOT_SENT_ERRORS) or self._keyed(idempotency_key, path)):
                     raise APIConnectionError(
                         f"No response from Kaimei at {self.base_url}: {exc}. The {verb} was not retried "
                         "because the server may already have applied it."
@@ -133,14 +133,14 @@ class Transport:
                 continue
 
             if idempotency_key and response.headers.get(IDEMPOTENCY_HEADER) == idempotency_key:
-                self.keys_honoured = True
+                self.keys_honoured_on.add(path)
             if raw and 200 <= response.status_code < 300:
                 return response.content
             if expected is not None and response.status_code == expected:
                 return _empty_or_decode(response)
             if 200 <= response.status_code < 300:
                 return _empty_or_decode(response)
-            if _should_retry(verb, response, self._keyed(idempotency_key)) and attempt < self.max_retries:
+            if _should_retry(verb, response, self._keyed(idempotency_key, path)) and attempt < self.max_retries:
                 pause = _retry_delay(response, attempt)
                 if pause is not None and waited + pause <= self.max_retry_wait:
                     time.sleep(pause)
@@ -150,8 +150,13 @@ class Transport:
 
         raise APIConnectionError(f"Could not reach Kaimei at {self.base_url}: {last_error}")
 
-    def _keyed(self, idempotency_key: Optional[str]) -> bool:
-        return bool(idempotency_key) and self.keys_honoured
+    @property
+    def keys_honoured(self) -> bool:
+        """Whether any route of this server has honoured a key."""
+        return bool(self.keys_honoured_on)
+
+    def _keyed(self, idempotency_key: Optional[str], path: str) -> bool:
+        return bool(idempotency_key) and path in self.keys_honoured_on
 
 
 def encode_json(body: Any) -> bytes:
