@@ -1,7 +1,7 @@
 {
  "object": "model_report",
  "generated_at": "2026-11-26T22:55:07.120907Z",
- "organization": "Kaimei Demo",
+ "organization": "Analytical Engines",
  "model": {
   "id": "mdl_credit",
   "name": "Credit risk scorer",
@@ -248,7 +248,7 @@
   "approved_at": "2026-11-26T22:01:27.696276Z",
   "approved_by": {
    "user_id": "usr_87d9df7f1a6b0afe769a",
-   "name": "Kaimei Demo",
+   "name": "Ada Lovelace",
    "role": "owner"
   },
   "adverse": {

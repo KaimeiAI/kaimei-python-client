@@ -187,7 +187,7 @@
    "background_source": "reference_data"
   },
   "requested_by": {
-   "name": "Kaimei Demo",
+   "name": "Ada Lovelace",
    "role": "owner"
   },
   "parts": false
@@ -328,7 +328,7 @@
    "approved_at": "2026-10-27T22:00:39.738743Z",
    "approved_by": {
     "user_id": "usr_87d9df7f1a6b0afe769a",
-    "name": "Kaimei Demo",
+    "name": "Ada Lovelace",
     "role": "owner"
    }
   },

@@ -187,7 +187,7 @@
    "background_source": "reference_data"
   },
   "requested_by": {
-   "name": "Kaimei Demo",
+   "name": "Ada Lovelace",
    "role": "owner"
   },
   "parts": false
@@ -333,7 +333,7 @@
    "content_hash": "cc8b52cfa73b91874fe37c9db825c350ec9c30dc360945ee0972eace8b70045c",
    "approved_at": "2026-10-27T22:00:39.738743Z",
    "approved_by": {
-    "name": "Kaimei Demo",
+    "name": "Ada Lovelace",
     "role": "owner"
    }
   },
@@ -464,7 +464,7 @@
   "revision": 4,
   "recorded_by": {
    "type": "user",
-   "name": "Kaimei Demo",
+   "name": "Ada Lovelace",
    "role": "owner"
   },
   "recorded_at": "2026-11-26T23:46:34.014218Z",
@@ -487,13 +487,13 @@
   {
    "at": "2026-11-26T23:46:34.014218Z",
    "action": "decision.policy_recorded",
-   "by": "Kaimei Demo (demo@kaimei.ai)",
+   "by": "Ada Lovelace (ada@example.com)",
    "summary": "Recorded what was decided for “APP-2026-00419”: declined."
   },
   {
    "at": "2026-11-26T23:46:39.546693Z",
    "action": "decision.policy_amended",
-   "by": "Kaimei Demo (demo@kaimei.ai)",
+   "by": "Ada Lovelace (ada@example.com)",
    "summary": "Amended what was recorded for “APP-2026-00419” (declined): decided by, rules and note changed."
   }
  ],
