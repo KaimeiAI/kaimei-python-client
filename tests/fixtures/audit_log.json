@@ -8,7 +8,7 @@
    "actor": {
     "type": "user",
     "id": "usr_demo",
-    "name": "Kaimei Demo (demo@kaimei.ai)"
+    "name": "Ada Lovelace (ada@example.com)"
    },
    "action": "auth.signed_in",
    "group": "auth",
@@ -16,7 +16,7 @@
    "target": {
     "type": "user",
     "id": "usr_demo",
-    "name": "Kaimei Demo (demo@kaimei.ai)"
+    "name": "Ada Lovelace (ada@example.com)"
    },
    "model_id": null,
    "detail": {
@@ -31,7 +31,7 @@
    "actor": {
     "type": "user",
     "id": "usr_demo",
-    "name": "Kaimei Demo (demo@kaimei.ai)"
+    "name": "Ada Lovelace (ada@example.com)"
    },
    "action": "decision.deleted",
    "group": "decision",
@@ -62,7 +62,7 @@
    "actor": {
     "type": "user",
     "id": "usr_demo",
-    "name": "Kaimei Demo (demo@kaimei.ai)"
+    "name": "Ada Lovelace (ada@example.com)"
    },
    "action": "decision.policy_recorded",
    "group": "decision",
@@ -89,7 +89,7 @@
    "actor": {
     "type": "user",
     "id": "usr_demo",
-    "name": "Kaimei Demo (demo@kaimei.ai)"
+    "name": "Ada Lovelace (ada@example.com)"
    },
    "action": "retention.applied",
    "group": "retention",
@@ -115,7 +115,7 @@
    "actor": {
     "type": "user",
     "id": "usr_demo",
-    "name": "Kaimei Demo (demo@kaimei.ai)"
+    "name": "Ada Lovelace (ada@example.com)"
    },
    "action": "hold.placed",
    "group": "hold",
@@ -140,7 +140,7 @@
    "actor": {
     "type": "user",
     "id": "usr_demo",
-    "name": "Kaimei Demo (demo@kaimei.ai)"
+    "name": "Ada Lovelace (ada@example.com)"
    },
    "action": "retention.schedule_set",
    "group": "retention",
@@ -163,7 +163,7 @@
    "actor": {
     "type": "user",
     "id": "usr_demo",
-    "name": "Kaimei Demo (demo@kaimei.ai)"
+    "name": "Ada Lovelace (ada@example.com)"
    },
    "action": "model.updated",
    "group": "model",
@@ -202,7 +202,7 @@
    "actor": {
     "type": "user",
     "id": "usr_demo",
-    "name": "Kaimei Demo (demo@kaimei.ai)"
+    "name": "Ada Lovelace (ada@example.com)"
    },
    "action": "api_key.created",
    "group": "api_key",
