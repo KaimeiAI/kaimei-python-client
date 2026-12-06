@@ -130,13 +130,20 @@ def _pre_step(optimizer: Any, args: Any, kwargs: Any) -> None:
         pass
 
 
+#: The attribute ``GradScaler.scale`` leaves on the tensor it returns: the loss as the loop computed it, before scaling.
+UNSCALED = "_kaimei_unscaled"
+
+
 def _wrap_backward(original: Any) -> Any:
     def backward(self: Any, gradient: Any = None, retain_graph: Any = None, create_graph: bool = False, inputs: Any = None) -> Any:
         try:
             if gradient is None and self.dim() == 0 and self.is_floating_point():
                 run = _run()
                 if run is not None:
-                    _losses().append(self.detach())
+                    # With mixed precision the loop calls scaler.scale(loss).backward(): the loss is the one before
+                    # scaling, not the scaled one (thousands of times larger, and changing with the scale).
+                    unscaled = getattr(self, UNSCALED, None)
+                    _losses().append(unscaled if unscaled is not None else self.detach())
                     if run._driver is None:
                         run._driver = DRIVER
         except Exception:  # noqa: BLE001
@@ -164,6 +171,25 @@ def _wrap_clip(original: Any) -> Any:
         return total
 
     return clip_grad_norm_
+
+
+def _wrap_scaler_scale(original: Any) -> Any:
+    def scale(self: Any, outputs: Any, *args: Any, **kwargs: Any) -> Any:
+        scaled = original(self, outputs, *args, **kwargs)
+        try:
+            if (
+                scaled is not outputs
+                and hasattr(scaled, "dim")
+                and scaled.dim() == 0
+                and hasattr(outputs, "detach")
+                and _run() is not None
+            ):
+                setattr(scaled, UNSCALED, outputs.detach())
+        except Exception:  # noqa: BLE001
+            pass
+        return scaled
+
+    return scale
 
 
 def _wrap_scaler_update(original: Any) -> Any:
@@ -212,6 +238,7 @@ def enable(module: str) -> None:
     _patches.wrap(torch.Tensor, "backward", _wrap_backward)
     _patches.wrap(torch.nn.utils, "clip_grad_norm_", _wrap_clip)
     for owner in _scalers(torch):
+        _patches.wrap(owner, "scale", _wrap_scaler_scale)
         _patches.wrap(owner, "update", _wrap_scaler_update)
         _patches.wrap(owner, "step", _wrap_scaler_step)
 

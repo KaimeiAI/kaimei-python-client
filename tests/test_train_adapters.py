@@ -105,16 +105,20 @@ def test_pytorch_amp_loss_scale(tmp_path: Path) -> None:
     kaimei.autolog("pytorch")
     model = torch.nn.Linear(2, 1)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    losses = []
     for _ in range(3):
         optimizer.zero_grad()
         loss = model(torch.randn(4, 2)).pow(2).mean()
         scaler.scale(loss).backward()
         scaler.step(optimizer)
         scaler.update()
+        losses.append(loss.item())
     run.finish()
     data = _one(tmp_path)["by_key"]
     assert len(data["opt/loss_scale"]) == 3 and data["opt/loss_scale"][0][1] > 1
     assert {v for _s, v in data["opt/skipped"]} <= {0.0, 1.0}
+    # train/loss is the loss the loop computed, not scaler.scale(loss) (65,536 times larger; found end to end).
+    assert [v for _s, v in data["train/loss"]] == pytest.approx(losses)
 
 
 def test_autolog_hooks_frameworks_imported_later(tmp_path: Path) -> None:
