@@ -8,8 +8,11 @@ histogram gradient boosting. An MLP's layers become its module tree. Fits nested
 search's candidates) are not recorded again.
 
 ``*SearchCV`` also gives one run per candidate, grouped, with the candidate's parameters as config and its
-cross-validated scores (``val/<scorer>``, ``train/<scorer>``) and ranks. ``partial_fit`` logs into the open run: one
-step per call, with ``train/loss`` when the estimator keeps ``loss_``.
+cross-validated scores (``val/<scorer>``, ``train/<scorer>``) and ranks. ``cross_validate`` (and so
+``cross_val_score``), ``cross_val_predict``, ``learning_curve``, ``validation_curve`` and ``permutation_test_score``
+are one run each, not one per fold: the estimator's parameters as config, each fold's scores as ``val/<scorer>`` (and
+``train/<scorer>``) at its fold's step, their means in the summary. ``partial_fit`` logs into the open run: one step
+per call, with ``train/loss`` when the estimator keeps ``loss_``.
 
 Without a run open, each recorded ``fit`` is a run of its own.
 """
@@ -29,6 +32,8 @@ _patches = Patches()
 _lock = threading.Lock()
 _active = 0
 DRIVER = "sklearn"
+#: Functions of ``sklearn.model_selection`` that fit clones of an estimator, fold by fold: one run each.
+META = ("cross_validate", "cross_val_score", "cross_val_predict", "learning_curve", "validation_curve", "permutation_test_score")
 
 
 def _enter() -> bool:
@@ -208,6 +213,73 @@ def _make_fit(original: Any) -> Any:
     return fit
 
 
+def record_folds(run: Any, function: str, estimator: Any, result: Any, seconds: float) -> None:
+    """What a cross-validation function returned, into ``run``."""
+    try:
+        params = estimator.get_params(deep=False)
+    except Exception:  # noqa: BLE001
+        params = {}
+    run.config.update({"estimator": type(estimator).__name__, "params": json_safe(params), "validation": function})
+    run._patch({"environment": {"framework": "sklearn"}})
+    summary: Dict[str, Any] = {"fit_time_seconds": seconds}
+    start = run.step
+    folds = 0
+    scores = result if isinstance(result, dict) else {"test_score": result} if function == "cross_val_score" else {}
+    for key, column in scores.items():
+        if isinstance(column, (str, bytes, dict)) or not hasattr(column, "__len__"):
+            continue
+        values = [v for v in (_number(item) for item in column) if v is not None]
+        if not values or len(values) != len(column):
+            continue
+        summary[f"{key}_mean"] = sum(values) / len(values)
+        prefix = "val/" if key.startswith("test_") else "train/" if key.startswith("train_") else None
+        if prefix is None:
+            continue
+        name = key.split("_", 1)[1]
+        for fold, value in enumerate(values):
+            run._log_internal({prefix + name: value}, step=start + fold)
+        folds = max(folds, len(values))
+    if function == "permutation_test_score" and isinstance(result, tuple) and len(result) == 3:
+        for key, value in (("score", result[0]), ("pvalue", result[2])):
+            number = _number(value)
+            if number is not None:
+                summary[key] = number
+    run.summary.update(summary)
+    if folds:
+        run._advance_step(start + folds)
+
+
+def _make_meta(function: str) -> Any:
+    def make(original: Any) -> Any:
+        def meta(*args: Any, **kwargs: Any) -> Any:
+            outermost = _enter()
+            try:
+                if not outermost:
+                    return original(*args, **kwargs)
+                estimator = args[0] if args else kwargs.get("estimator")
+                label = type(estimator).__name__ if estimator is not None else "estimator"
+                run, owned = ensure_run("sklearn", name=f"{label}-{function}")
+                began = time.perf_counter()
+                try:
+                    result = original(*args, **kwargs)
+                except BaseException as exc:
+                    end_run(run, owned, exc)
+                    raise
+                if run is not None:
+                    try:
+                        record_folds(run, function, estimator, result, time.perf_counter() - began)
+                    except Exception:  # noqa: BLE001
+                        pass
+                end_run(run, owned)
+                return result
+            finally:
+                _leave()
+
+        return meta
+
+    return make
+
+
 def _make_partial(original: Any) -> Any:
     def partial_fit(self: Any, *args: Any, **kwargs: Any) -> Any:
         if _active:
@@ -243,6 +315,12 @@ def patch_module(module: Any) -> None:
         from sklearn.base import BaseEstimator
     except Exception:  # noqa: BLE001
         return
+    if module.__name__ in ("sklearn.model_selection", "sklearn.model_selection._validation"):
+        # Both: code that imported a function before autolog() calls the module's own (cross_val_score calls
+        # cross_validate there), code that imports it after gets the package's.
+        for function in META:
+            if isinstance(vars(module).get(function), types.FunctionType):
+                _patches.wrap(module, function, _make_meta(function))
     for value in list(vars(module).values()):
         if not isinstance(value, type) or not issubclass(value, BaseEstimator):
             continue

@@ -279,6 +279,8 @@ class Run(Listener):
         self._dropped = 0
         self._closed = False
         self._finishing = False
+        # finish() returned: no more points, though the run's end may still wait for its environment (see finish).
+        self._sealed = False
         self._quiet = quiet
         self._stderr = _console.original_stderr()
         self.sync = sync
@@ -416,11 +418,19 @@ class Run(Listener):
         if self._console_on:
             _console.install(_console_sink)
         self._env_thread: Optional[threading.Thread] = None
+        self._env_done = True
+        self._end_after_env: Optional[Tuple[Dict[str, Any], Optional[float]]] = None
         if environment:
-            self._env_thread = threading.Thread(
-                target=self._capture_environment, args=(code,), name="kaimei-environment", daemon=True
-            )
-            self._env_thread.start()
+            if code != "diff" and _environment.warm(code):
+                # Read once in this process already: at once, on this thread (a run per scikit-learn fit costs
+                # no git commands and no thread).
+                self._capture_environment(code)
+            else:
+                self._env_done = False
+                self._env_thread = threading.Thread(
+                    target=self._read_environment, args=(code,), name="kaimei-environment", daemon=True
+                )
+                self._env_thread.start()
         if self._resumed:
             self.event("resume")
         self._announce()
@@ -486,6 +496,17 @@ class Run(Listener):
             self._stderr.flush()
         except Exception:  # noqa: BLE001
             pass
+
+    def _read_environment(self, code: Union[bool, str]) -> None:
+        """The environment thread: read it, then end the run if finish(wait=False) left that to this thread."""
+        try:
+            self._capture_environment(code)
+        finally:
+            with self._lock:
+                self._env_done = True
+                pending, self._end_after_env = self._end_after_env, None
+            if pending is not None:
+                self._end(pending[0], False, pending[1])
 
     def _capture_environment(self, code: Union[bool, str]) -> None:
         try:
@@ -587,7 +608,7 @@ class Run(Listener):
         when: Optional[int] = None,
         move: bool = False,
     ) -> None:
-        if self._closed or os.getpid() != self._pid or (gate and not self._log_rank):
+        if self._closed or self._sealed or os.getpid() != self._pid or (gate and not self._log_rank):
             return
         moment = now_ms() if when is None else int(when)
         entries: List[tuple] = []
@@ -1344,10 +1365,27 @@ class Run(Listener):
                 "summary": json_safe(self.summary.as_dict()),
                 "model": model,
             }
-            if self._env_thread is not None:
-                # A short run still gets its environment (packages and git take a moment to read).
-                self._env_thread.join(timeout=10.0)
             with self._lock:
+                self._sealed = True
+                handed = not wait and not self._env_done
+                if handed:
+                    # A short run still gets its environment (packages and git take a moment to read the first time
+                    # in a process), but wait=False never waits for it: the environment thread ends the run.
+                    self._end_after_env = (body, timeout)
+            if handed:
+                return
+            if self._env_thread is not None and not self._env_done:
+                self._env_thread.join(timeout=10.0)
+            self._end(body, wait, timeout)
+        except Exception:  # noqa: BLE001
+            logger.warning("Kaimei: finishing run %s failed; its journal is at %s.", self.id, self.dir, exc_info=True)
+
+    def _end(self, body: Dict[str, Any], wait: bool = False, timeout: Optional[float] = None) -> None:
+        """The run's last record, its journal closed and its upload finished (or handed to the upload thread)."""
+        try:
+            with self._lock:
+                if self._closed:
+                    return
                 self._closed = True
                 self._items.append(("x", body))
             if self._console_on:
@@ -1362,6 +1400,16 @@ class Run(Listener):
             self._upload_at_end(wait, timeout)
         except Exception:  # noqa: BLE001
             logger.warning("Kaimei: finishing run %s failed; its journal is at %s.", self.id, self.dir, exc_info=True)
+
+    def _settle(self) -> None:
+        """At exit: an end left to the environment thread happens now (that thread dies with the process)."""
+        thread = self._env_thread
+        if thread is not None and self._end_after_env is not None:
+            thread.join(timeout=10.0)
+        with self._lock:
+            pending, self._end_after_env = self._end_after_env, None
+        if pending is not None:
+            self._end(pending[0], False, pending[1])
 
     def _upload_at_end(self, wait: bool, timeout: Optional[float]) -> None:
         uploader = self._uploader
@@ -1763,6 +1811,7 @@ def _at_exit() -> None:
             run.finish(status, _exit=exit_info(*exc))
         else:
             run.finish()
+        run._settle()
     if _uploads.UPLOADS.pending():
         _uploads.UPLOADS.wait_all(stall=60.0)
 

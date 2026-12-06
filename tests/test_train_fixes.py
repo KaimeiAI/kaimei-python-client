@@ -645,3 +645,79 @@ def test_tensorboard_reads_no_events_linked_from_outside_the_log_directory(tmp_p
         pytest.skip(f"can't make a folder link here: {exc}")
     root = (tmp_path / "logs").resolve()
     assert [folder.name for folder, _files in event_dirs(root)] == ["mine"]
+
+
+# --- 4. scikit-learn under autolog -----------------------------------------------------------------------------------
+
+
+def _regression() -> Tuple[Any, Any]:
+    np = pytest.importorskip("numpy")
+    rng = np.random.RandomState(0)
+    return rng.randn(200, 5), rng.randn(200)
+
+
+def test_cross_validation_is_one_run_not_one_per_fold(tmp_path: Path) -> None:
+    pytest.importorskip("sklearn")
+    from sklearn.linear_model import LinearRegression
+    from sklearn.model_selection import cross_val_score  # bound before autolog(), as scripts do
+
+    from kaimei.train.export import read_journals
+    from kaimei.train.journal import find_journals
+
+    X, y = _regression()
+    kaimei.autolog(["sklearn"], sync="offline", dir=str(tmp_path), **OPTIONS)
+    scores = cross_val_score(LinearRegression(), X, y, cv=5)
+    journals = find_journals(tmp_path)
+    assert len(journals) == 1  # it was one run per fold
+    data = read_journals(journals)
+    folds = [(r["step"], r["value"]) for r in data["series"] if r["key"] == "val/score"]
+    assert [s for s, _v in folds] == [0, 1, 2, 3, 4]
+    assert [v for _s, v in folds] == pytest.approx(list(scores))
+    assert data["run"]["config"]["estimator"] == "LinearRegression"
+    assert data["run"]["summary"]["test_score_mean"] == pytest.approx(float(scores.mean()))
+    import sklearn.model_selection as model_selection
+
+    model_selection.cross_validate(LinearRegression(), X, y, cv=3)  # the package's, looked up after autolog()
+    assert len(find_journals(tmp_path)) == 2
+
+
+def test_runs_per_fit_read_git_once_and_never_wait_for_it(tmp_path: Path, monkeypatch: Any) -> None:
+    """Each outermost fit is a run, and finish(wait=False) joined the environment thread, which ran git again: a
+    0.3 ms LinearRegression.fit took 188 ms. git now runs once per process, nothing waits for it, and every run
+    still gets its environment (its end waits on the environment thread, not on the training thread)."""
+    import time
+
+    pytest.importorskip("sklearn")
+    from sklearn.linear_model import LinearRegression
+
+    from kaimei.train import run as run_module
+    from kaimei.train.capture import environment as E
+    from kaimei.train.export import read_journals
+    from kaimei.train.journal import find_journals
+
+    calls = []
+
+    def slow_git(cwd: Any = None) -> Dict[str, Any]:
+        calls.append(1)
+        time.sleep(1.0)
+        return {"commit": "abc123", "dirty": False}
+
+    monkeypatch.setattr(E, "_cached", None)
+    monkeypatch.setattr(E, "_git_cache", {}, raising=False)
+    monkeypatch.setattr(E, "git", slow_git)
+    X, y = _regression()
+    kaimei.autolog(["sklearn"], sync="offline", dir=str(tmp_path), console=False, hardware=False, quiet=True, environment=True)
+    began = time.perf_counter()
+    for _ in range(5):
+        LinearRegression().fit(X, y)
+    assert time.perf_counter() - began < 0.9  # the first fit alone waited a second for git
+    for open_run in list(run_module._open_runs):
+        open_run._settle()  # what the process does at exit
+    assert calls == [1]
+    runs = [read_journals([d])["run"] for d in find_journals(tmp_path)]
+    assert len(runs) == 5
+    assert all(r["environment"]["git"]["commit"] == "abc123" and r["status"] == "finished" for r in runs)
+    began = time.perf_counter()
+    LinearRegression().fit(X, y)  # warm: read on the training thread at once, no thread at all
+    assert time.perf_counter() - began < 0.5
+    assert read_journals(find_journals(tmp_path)[-1:])["run"]["environment"]["git"]["commit"] in ("abc123",)

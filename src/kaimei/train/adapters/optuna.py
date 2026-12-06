@@ -26,9 +26,9 @@ def track(objective: Callable[[Any], Any], **run_options: Any) -> Callable[[Any]
 
         study = getattr(trial, "study", None)
         parent = current_run()
-        options: Dict[str, Any] = {
-            key: value for key, value in DEFAULTS.items() if key in ("project", "client", "api_key", "base_url", "dir", "sync")
-        }
+        # autolog()'s options, but not those a trial's run sets itself (its name, group and job type).
+        shared = ("project", "client", "api_key", "base_url", "dir", "sync", "environment", "code", "console", "detail")
+        options: Dict[str, Any] = {key: value for key, value in DEFAULTS.items() if key in shared}
         options.update(run_options)
         options.setdefault("source", "autolog")
         options.setdefault("hardware", False)

@@ -39,6 +39,9 @@ MAX_DIFF_BYTES = 1024 * 1024
 
 _cache_lock = threading.Lock()
 _cached: Optional[Dict[str, Any]] = None
+#: git facts by working directory, read once per process (each read is four git commands).
+_git_lock = threading.Lock()
+_git_cache: Dict[str, Optional[Dict[str, Any]]] = {}
 
 
 def basic(argv: bool = True, rank: int = 0, world_size: int = 1) -> Dict[str, Any]:
@@ -77,7 +80,8 @@ def frameworks() -> Dict[str, str]:
 
 
 def full(code: Any = True, packages: bool = True) -> Dict[str, Any]:
-    """The slower part (packages, git, CPU model, memory, GPUs), read once per process on a background thread."""
+    """The slower part (packages, git, CPU model, memory, GPUs), read once per process (git once per working
+    directory) on a background thread; later runs of the process get it at once (see :func:`warm`)."""
     global _cached
     with _cache_lock:
         if _cached is None:
@@ -87,10 +91,35 @@ def full(code: Any = True, packages: bool = True) -> Dict[str, Any]:
             _cached = found
         env = dict(_cached)
     if code:
-        repo = git()
+        repo = _git_once()
         if repo:
             env["git"] = repo
     return env
+
+
+def warm(code: Any = True) -> bool:
+    """Whether :func:`full` answers from what this process has read already (no command to run, nothing to wait
+    for). Takes no lock: it is asked on the training thread while another thread may be reading."""
+    if _cached is None:
+        return False
+    if not code:
+        return True
+    try:
+        return os.getcwd() in _git_cache
+    except OSError:
+        return False
+
+
+def _git_once() -> Optional[Dict[str, Any]]:
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return None
+    with _git_lock:  # runs started meanwhile wait for this read instead of running git themselves
+        if cwd not in _git_cache:
+            _git_cache[cwd] = git()
+        known = _git_cache[cwd]
+    return dict(known) if known else None
 
 
 def installed_packages() -> Dict[str, str]:
@@ -238,4 +267,4 @@ def gpus() -> List[Dict[str, Any]]:
     return found
 
 
-__all__ = ["basic", "frameworks", "full", "git", "git_diff", "installed_packages"]
+__all__ = ["basic", "frameworks", "full", "git", "git_diff", "installed_packages", "warm"]
