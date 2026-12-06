@@ -396,3 +396,45 @@ def test_sync_takes_a_lock_whose_process_id_was_reused_for_gone(tmp_path: Path) 
         child.wait()
     assert fake.runs[run.id]["status"] == "crashed"
     run.finish()
+
+
+# --- 8. the wandb stand-in and the real wandb ----------------------------------------------------------------------
+
+
+def test_install_leaves_the_real_wandbs_own_lazy_imports_alone(tmp_path: Path) -> None:
+    """A library imported the real wandb before install(), and keeps calling it. The real wandb.init imports a
+    submodule on first use (0.19.1: wandb.sdk.lib.service_connection); the stub finder served it a do-nothing stand-in.
+    Code that imports wandb after install() still gets the stand-in."""
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    package = tmp_path / "site" / "wandb"
+    (package / "sdk").mkdir(parents=True)
+    (package / "__init__.py").write_text(
+        "__version__ = '0.19.1'\nfrom wandb import sdk\n\n\ndef init(**kwargs):\n"
+        "    from wandb.sdk import lazy  # imported on first use, as the real SDK does\n    return lazy.start(**kwargs)\n",
+        encoding="utf-8",
+    )
+    (package / "sdk" / "__init__.py").write_text("", encoding="utf-8")
+    (package / "sdk" / "lazy.py").write_text("def start(**kwargs):\n    return 'a real wandb run'\n", encoding="utf-8")
+    code = textwrap.dedent(
+        """
+        import sys
+        import wandb as real_wandb
+        import kaimei.compat.wandb as kw
+        kw.install()
+        print(real_wandb.init(project="x"))
+        print(type(sys.modules["wandb.sdk.lazy"].__loader__).__name__)
+        import wandb
+        print(wandb is kw, wandb.init is kw.init)
+        import wandb.apis.public  # a module under the stand-in: still the stand-in's
+        print(type(sys.modules["wandb.apis.public"].__loader__).__name__)
+        """
+    )
+    src = Path(kaimei.__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(tmp_path / "site"), str(src)]))
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.split("\n")[:4] == ["a real wandb run", "SourceFileLoader", "True True", "_StubFinder"]

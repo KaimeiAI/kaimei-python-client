@@ -1131,6 +1131,11 @@ class _StubFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
         if not fullname.startswith("wandb.") or sys.modules.get("wandb") is not _SELF:
             return None
+        parent = sys.modules.get(fullname.rpartition(".")[0])
+        if parent is not None and parent is not _SELF and getattr(getattr(parent, "__spec__", None), "loader", None) is not self:
+            # A submodule of the real wandb (imported before install(), and held by code that keeps calling it, as
+            # wandb.init imports wandb.sdk.lib.service_connection on first use): it imports as it always did.
+            return None
         return importlib.machinery.ModuleSpec(fullname, self, is_package=True)
 
     def create_module(self, spec: Any) -> Any:
