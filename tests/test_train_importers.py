@@ -185,6 +185,31 @@ def test_tensorboard_event_files_with_their_wall_times(tmp_path: Path) -> None:
     assert run["run"]["config"] == {"lr": 0.1, "layers": 2}  # TensorBoard's hyperparameters
 
 
+def test_tensorboard_add_hparams_folder_belongs_to_its_run(tmp_path: Path) -> None:
+    """SummaryWriter.add_hparams without run_name writes into a new folder named by the time inside the run's own.
+    Found end to end: each became a second run of one point, and the real run had no config."""
+    pytest.importorskip("tensorboard")
+    pytest.importorskip("torch")
+    from torch.utils.tensorboard import SummaryWriter
+
+    from kaimei.train.importers.tensorboard import event_dirs
+
+    logdir = tmp_path / "runs"
+    for name, lr in (("a", 0.1), ("b", 0.01)):
+        writer = SummaryWriter(str(logdir / name))
+        for step in range(3):
+            writer.add_scalar("train/loss", 1.0 / (step + 1), step, walltime=1733400000 + step)
+        writer.add_hparams({"lr": lr, "layers": 2}, {"hparam/acc": 0.9})
+        writer.close()
+    assert len(event_dirs(logdir)) == 4  # each run's folder and its add_hparams folder
+    results, runs = _offline(importer_for("tensorboard", str(logdir)), tmp_path)
+    assert sorted(r.source_id for r in results) == ["a", "b"]
+    run = runs["a"]
+    assert run["run"]["config"] == {"lr": 0.1, "layers": 2}
+    assert run["run"]["summary"]["hparam/acc"] == pytest.approx(0.9)
+    assert "hparam/acc" not in run["by_key"] and len(run["by_key"]["train/loss"]) == 3
+
+
 # --- MLflow --------------------------------------------------------------------------------------------------------------
 
 

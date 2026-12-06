@@ -15,10 +15,11 @@ import functools
 import hashlib
 import math
 import os
+import re
 import struct
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from .._util import atomic_write_json, log, read_json
 from .._values import BINS, QUANTILES
@@ -370,6 +371,32 @@ def event_dirs(root: Path) -> List[Tuple[Path, List[Path]]]:
     return sorted(found)
 
 
+#: The folder PyTorch's ``SummaryWriter.add_hparams`` makes inside a run's own: named by ``str(time.time())``.
+_TIME_NAMED = re.compile(r"\d{9,11}(\.\d+)?")
+
+
+def _has_hparams(files: List[Path]) -> bool:
+    parse = parser()
+    for path in files:
+        for data, _end in read_records(path):
+            try:
+                event = parse(data)
+            except Exception:  # noqa: BLE001
+                continue
+            if event and any(kind == "hparams" for _tag, kind, _payload in event["values"]):
+                return True
+    return False
+
+
+def hparams_parent(folder: Path, files: List[Path], folders: Set[Path]) -> Optional[Path]:
+    """The run folder that ``folder`` holds the hyperparameters of, or None. ``SummaryWriter.add_hparams`` (without
+    ``run_name``) writes the hyperparameters and their metrics into a new folder named by the time inside the run's
+    own, and TensorBoard shows them as that run's: they become its config and summary, not a run of their own."""
+    if folder.parent in folders and _TIME_NAMED.fullmatch(folder.name) and _has_hparams(files):
+        return folder.parent
+    return None
+
+
 def run_id_for(path: Path) -> str:
     key = os.path.normcase(str(path.resolve()))
     return "run_" + hashlib.sha256(f"tensorboard:{key}".encode("utf-8")).hexdigest()[:20]
@@ -401,7 +428,9 @@ class Mirrored:
         self.parse = parser()
         self.events = 0
 
-    def read(self, path: Path) -> int:
+    def read(self, path: Path, hparams: bool = False) -> int:
+        """Mirror ``path``'s new events. ``hparams``: a file of ``add_hparams``'s folder, whose hyperparameters join
+        the config and whose metrics join the summary."""
         from ..media import Image, Text
 
         start = int(self.offsets.get(path.name, 0))
@@ -418,6 +447,13 @@ class Mirrored:
             when = int(float(event["wall_time"] or time.time()) * 1000)
             run = self.run
             for tag, kind, payload in event["values"]:
+                if hparams:
+                    if kind == "hparams":
+                        run.config.update(payload)
+                    elif kind == "scalar":
+                        run.summary.update({tag: float(payload)})
+                    count += 1
+                    continue
                 if kind == "scalar":
                     run._log_internal({tag: float(payload)}, step=step, when=when)
                 elif kind == "histogram":
@@ -464,11 +500,15 @@ def mirror(
     began = time.monotonic()
     try:
         while True:
-            for folder, files in event_dirs(root):
-                if folder not in mirrored:
-                    mirrored[folder] = Mirrored(root, folder, **run_options)
+            found = event_dirs(root)
+            folders = {folder for folder, _files in found}
+            for folder, files in found:
+                parent = hparams_parent(folder, files, folders)
+                target = parent if parent is not None else folder
+                if target not in mirrored:
+                    mirrored[target] = Mirrored(root, target, **run_options)
                 for path in files:
-                    mirrored[folder].read(path)
+                    mirrored[target].read(path, hparams=parent is not None)
             if not follow or (max_seconds is not None and time.monotonic() - began >= max_seconds):
                 break
             time.sleep(max(0.1, poll))
@@ -495,10 +535,22 @@ class TensorBoardImporter(Importer):
         self.project = project
 
     def runs(self) -> Iterator[SourceRun]:
-        for folder, files in event_dirs(self.root):
+        found = event_dirs(self.root)
+        folders = {folder for folder, _files in found}
+        extra: Dict[Path, List[Path]] = {}
+        folded: Set[Path] = set()
+        for folder, files in found:
+            parent = hparams_parent(folder, files, folders)
+            if parent is not None:
+                extra.setdefault(parent, []).extend(files)
+                folded.add(folder)
+        for folder, files in found:
+            if folder in folded:
+                continue
             relative = folder.relative_to(self.root).as_posix()
             name = self.root.name if relative in ("", ".") else f"{self.root.name}/{relative}"
             config: Dict[str, Any] = {}
+            summary: Dict[str, Any] = {}
             times = _event_times(files)
             yield SourceRun(
                 tool=self.tool,
@@ -506,10 +558,11 @@ class TensorBoardImporter(Importer):
                 name=name,
                 project=self.project or self.root.name,
                 config=config,
+                summary=summary,
                 started_at=times[0],
                 ended_at=times[1],
                 framework="tensorboard",
-                items=functools.partial(_event_items, files, config),
+                items=functools.partial(_event_items, files, config, summary, extra.get(folder, [])),
             )
 
 
@@ -530,8 +583,22 @@ def _event_times(files: List[Path]) -> Tuple[Optional[int], Optional[int]]:
     return first, last
 
 
-def _event_items(files: List[Path], config: Dict[str, Any]) -> Iterator[Any]:
+def _event_items(
+    files: List[Path], config: Dict[str, Any], summary: Optional[Dict[str, Any]] = None, hparams: Optional[List[Path]] = None
+) -> Iterator[Any]:
     parse = parser()
+    for path in hparams or []:
+        # add_hparams's own folder: its hyperparameters are the run's config, its metrics the run's summary.
+        for data, _end in read_records(path):
+            try:
+                event = parse(data)
+            except Exception:  # noqa: BLE001
+                continue
+            for tag, kind, payload in (event or {}).get("values", []):
+                if kind == "hparams":
+                    config.update(payload)
+                elif kind == "scalar" and summary is not None:
+                    summary[tag] = float(payload)
     images = texts = 0
     for path in files:
         for data, _end in read_records(path):
@@ -576,6 +643,7 @@ __all__ = [
     "crc32c",
     "event_dirs",
     "histogram_distribution",
+    "hparams_parent",
     "masked_crc",
     "mirror",
     "parse_event_minimal",
