@@ -36,7 +36,9 @@ episode that is over (a spike that recovered, a plateau that ended).
 
 **Series keys read** (the wire contract's conventions): the training loss (``train/loss``, ``loss``, else any
 non-validation key with "loss"), validation series (``val/``, ``valid/``, ``validation/``, ``eval/``, ``val_``),
-``opt/lr``, ``opt/grad_norm``, ``opt/clipped``, ``opt/loss_scale``, ``opt/skipped``, ``perf/steps_per_sec``,
+``opt/lr``, ``opt/grad_norm``, ``opt/clipped``, ``opt/loss_scale``, ``opt/skipped`` (and for which steps the loss
+scaler skipped, ``loss_scale``, ``train/loss_scale``, ``amp/loss_scale``, ``scaler/scale`` and ``amp/skipped``, as
+other clients name them), ``perf/steps_per_sec``,
 ``perf/step_time``, ``perf/data_wait_frac`` (and ``perf/rank<r>/...`` for other ranks), ``system/gpu<i>/util`` and
 ``system/gpu<i>/memory_percent`` (and ``system/rank<r>/gpu<i>/...``), ``landscape/sharpness``,
 ``landscape/stability_line``, ``landscape/step_probe/x<k>``, ``retain/<metric>`` (skills a fine-tune should keep),
@@ -841,13 +843,89 @@ def _lossy(key: str) -> bool:
     return ("loss" in lowered or "perplexity" in lowered) and not lowered.startswith(("layers/", "dist/", "landscape/"))
 
 
+#: Where a client says its loss scaler skipped a step (1) or not (0), and what its loss scale was: the contract's keys,
+#: and names other clients log them under.
+_SKIPPED_KEYS = ("opt/skipped", "amp/skipped")
+_SCALE_KEYS = ("opt/loss_scale", "loss_scale", "train/loss_scale", "amp/loss_scale", "scaler/scale")
+
+
+class _Skips:
+    """The steps a run's loss scaler skipped for overflow, as any client may say it: a ``skipped`` flag at the step, or
+    the loss scale falling there (one halving for each overflow). Each is a span ``(first step, last step, how many
+    skipped)``; the count is ``None`` where an envelope shows the scale fell but not how often."""
+
+    def __init__(self, ctx: _Context) -> None:
+        flags_key, scale_key = ctx.first_key(_SKIPPED_KEYS), ctx.first_key(_SCALE_KEYS)
+        #: Whether the run says anything of a loss scaler.
+        self.known = flags_key is not None or scale_key is not None
+        self.spans: List[Tuple[int, int, Optional[int]]] = []
+        if flags_key is not None:
+            flags = ctx.scalars[flags_key]
+            for index, (lo, hi) in enumerate(_buckets(flags)):
+                mean = _number(flags.env_mean[index]) if index < len(flags.env_mean) else None
+                count = int(flags.env_count[index]) if index < len(flags.env_count) else 1
+                nonfinite = int(flags.env_nonfinite[index]) if index < len(flags.env_nonfinite) else 0
+                skipped = round((mean or 0.0) * max(0, count - nonfinite))
+                if skipped:
+                    self.spans.append((lo, hi, skipped))
+            for step, value in zip(flags.step, flags.value):
+                if _finite(value) and value >= 0.5:
+                    self.spans.append((int(step), int(step), 1))
+        if scale_key is not None:
+            scale = ctx.scalars[scale_key]
+            highs = [_number(value) for value in scale.env_max]
+            for index, (lo, hi) in enumerate(_buckets(scale)):
+                low = _number(scale.env_min[index]) if index < len(scale.env_min) else None
+                before = [high for high in highs[max(0, index - 1) : index + 1] if high is not None]
+                if low is not None and before and low < max(before):
+                    self.spans.append((lo, hi, None))
+            previous: Optional[Tuple[int, float]] = None
+            for step, value in zip(scale.step, scale.value):
+                if not _finite(value) or value <= 0:
+                    continue
+                if previous is not None and value < previous[1]:
+                    # Logged after the scaler's update the drop shows at the skipped step, before it at the next.
+                    halvings = max(1, round(math.log2(previous[1] / value)))
+                    self.spans.append((previous[0], int(step), halvings))
+                previous = (int(step), float(value))
+        self.spans.sort()
+        self._starts = [span[0] for span in self.spans]
+
+    def explain(self, lo: int, hi: int, count: int) -> bool:
+        """Whether skipped steps account for ``count`` non-finite values between steps ``lo`` and ``hi``."""
+        if not self.spans:
+            return False
+        found = 0
+        end = bisect.bisect_right(self._starts, hi)
+        for _first, last, skipped in self.spans[:end]:
+            if last < lo:
+                continue
+            if skipped is None:
+                return True
+            found += skipped
+            if found >= count:
+                return True
+        return False
+
+
+def _buckets(series: Series) -> List[Tuple[int, int]]:
+    """The step range of each bucket of a series' envelope: after the bucket before it, up to its own last step."""
+    out: List[Tuple[int, int]] = []
+    before = -(2**62)
+    for step in series.env_step:
+        out.append((before + 1, int(step)))
+        before = int(step)
+    return out
+
+
 def _non_finite(ctx: _Context) -> Optional[List[Finding]]:
     losses = [key for key in ctx.keys if _lossy(key)]
     grads = [key for key in _GRAD_KEYS if key in ctx.scalars]
     measures = [name for name in ("layers/weight_norm", "layers/nonfinite", "layers/grad_norm") if name in ctx.matrices]
     if not (losses or grads or measures):
         return None
-    amp = "opt/loss_scale" in ctx.scalars or "opt/skipped" in ctx.scalars
+    skips = _Skips(ctx)
+    amp = skips.known
     hits: List[Tuple[int, str, str, int]] = []
     active = False
     last_bad: Optional[int] = None
@@ -867,12 +945,16 @@ def _non_finite(ctx: _Context) -> Optional[List[Finding]]:
         curve = ctx.curve(key)
         if curve is None or not curve.bad:
             continue
-        if amp and not loss_hit and not _persistent(curve):
-            # Mixed precision: an overflowing step is skipped by the loss scaler, as designed.
-            continue
-        first = min(curve.bad)
-        hits.append((first[0], key, first[1], sum(count for _step, _word, count in curve.bad)))
-        newest = max(step for step, _word, _count in curve.bad)
+        counted = curve.bad
+        if amp and not loss_hit:
+            # Mixed precision: a step the loss scaler skipped for overflow has a non-finite norm by design, whichever
+            # client logged it. What no skip accounts for counts only when it keeps coming.
+            counted, places = _unexplained(ctx.scalars[key], curve, skips)
+            if not counted or not _keeps_coming(places, len(curve.raw_steps), [n for _s, _w, n in counted]):
+                continue
+        first = min(counted)
+        hits.append((first[0], key, first[1], sum(count for _step, _word, count in counted)))
+        newest = max(step for step, _word, _count in counted)
         last_bad = newest if last_bad is None else max(last_bad, newest)
         if sum(1 for step in curve.raw_steps if step > newest) < 20:
             active = True
@@ -925,17 +1007,39 @@ def _non_finite(ctx: _Context) -> Optional[List[Finding]]:
 
 def _persistent(curve: _Curve) -> bool:
     """Whether non-finite values of a series keep coming: three in a row, or half of its last twenty points."""
-    if not curve.raw_bad_after:
-        return any(count >= 3 for _step, _word, count in curve.bad)
-    places = sorted(curve.raw_bad_after)
+    return _keeps_coming(curve.raw_bad_after, len(curve.raw_steps), [count for _step, _word, count in curve.bad])
+
+
+def _keeps_coming(raw_places: Sequence[int], raw_points: int, counts: Sequence[int]) -> bool:
+    """:func:`_persistent` of some of a series' non-finite values: their places among its ``raw_points`` finite raw
+    points, or without raw ones, their envelope buckets' ``counts``."""
+    if not raw_places:
+        return any(count >= 3 for count in counts)
+    places = sorted(raw_places)
     run = 1
     for index in range(1, len(places)):
         run = run + 1 if places[index] == places[index - 1] else 1
         if run >= 3:
             return True
-    total = len(curve.raw_steps) + len(places)
-    recent = [place for place in places if place >= len(curve.raw_steps) - 20]
+    total = raw_points + len(places)
+    recent = [place for place in places if place >= raw_points - 20]
     return total >= 4 and len(recent) >= 10
+
+
+def _unexplained(series: Series, curve: _Curve, skips: _Skips) -> Tuple[List[Tuple[int, str, int]], List[int]]:
+    """A series' non-finite values that no skipped step accounts for, and the places of the raw ones among them."""
+    env_bad = len(curve.bad) - len(curve.raw_bad_after)
+    spans = {hi: lo for lo, hi in _buckets(series)}
+    kept: List[Tuple[int, str, int]] = []
+    for step, word, count in curve.bad[:env_bad]:
+        if not skips.explain(spans.get(step, step), step, count):
+            kept.append((step, word, count))
+    places: List[int] = []
+    for (step, word, count), place in zip(curve.bad[env_bad:], curve.raw_bad_after):
+        if not skips.explain(step, step, count):
+            kept.append((step, word, count))
+            places.append(place)
+    return kept, places
 
 
 def _divergence(ctx: _Context) -> Optional[List[Finding]]:
@@ -1689,6 +1793,13 @@ def _global_grad(ctx: _Context) -> Tuple[Optional[str], List[int], List[float]]:
     return "layers/grad_norm", steps, values
 
 
+#: A gradient norm is judged against its running median, held at least at a tenth of the largest running median it has
+#: had (:data:`_GRAD_DAMP`) and at :data:`_GRAD_FLOOR`: once a run has converged its norms are tiny, and a batch at
+#: twenty times a median of 0.0003 (0.006) is no explosion. So no norm under ``times`` x 0.01 ever counts.
+_GRAD_FLOOR = 0.01
+_GRAD_DAMP = 10.0
+
+
 def _exploding_gradients(ctx: _Context) -> Optional[List[Finding]]:
     key, steps, values = _global_grad(ctx)
     if key is None:
@@ -1701,20 +1812,28 @@ def _exploding_gradients(ctx: _Context) -> Optional[List[Finding]]:
     fire: List[bool] = []
     hold: List[bool] = []
     baselines: List[float] = []
-    baseline = math.nan
+    medians: List[float] = []
+    baseline = median = math.nan
+    #: The largest running median since the grace ended: what the run's gradients were while it learned.
+    reference = 0.0
     streak = 0
     for index, value in enumerate(values):
+        after = ctx.after_grace(steps[index])
         if len(window) >= 10:
             if streak == 0:
-                baseline = window.median()
-            high = baseline > 0 and value > times * baseline and ctx.after_grace(steps[index])
+                median = window.median()
+                reference = max(reference, median)
+                baseline = max(median, _GRAD_FLOOR, reference / _GRAD_DAMP)
+            high = value > times * baseline and after
         else:
             high = False
         streak = streak + 1 if high else 0
         fire.append(high)
-        hold.append(len(window) >= 10 and baseline > 0 and value > 0.5 * times * baseline)
+        hold.append(len(window) >= 10 and value > 0.5 * times * baseline)
         baselines.append(baseline)
-        if not high:
+        medians.append(median)
+        # The baseline is learned once the grace is over: the first steps' norms say little of the run's.
+        if not high and after:
             window.add(value)
     episodes = _episodes(fire, hold, need, 10 if key != "layers/grad_norm" else 3)
     # A smooth exponential rise drags a running median along with it: fit the growth over the last tenth of the run.
@@ -1725,7 +1844,9 @@ def _exploding_gradients(ctx: _Context) -> Optional[List[Finding]]:
     if len(tail) < 20:
         tail = [i for i, step in enumerate(grid_steps) if ctx.after_grace(step)][-20:]
     grown: Optional[Tuple[int, int, float]] = None
-    if len(tail) >= 10 and all(grid_values[i] > 0 for i in tail):
+    # Growth counts when it ends where an explosion would: tiny norms growing tenfold are still tiny.
+    least = times * max(_GRAD_FLOOR, reference / _GRAD_DAMP)
+    if len(tail) >= 10 and all(grid_values[i] > 0 for i in tail) and grid_values[tail[-1]] > least:
         logs = [math.log(grid_values[i]) for i in tail]
         slope, fit = _linfit([float(grid_steps[i]) for i in tail], logs)
         growth = math.exp(slope * (grid_steps[tail[-1]] - grid_steps[tail[0]])) if slope > 0 else 1.0
@@ -1737,12 +1858,22 @@ def _exploding_gradients(ctx: _Context) -> Optional[List[Finding]]:
         lo, hi, active = _ends(steps, episodes[-1])
         at = len(values) - 1 if active else episodes[-1][1]
         base = baselines[episodes[-1][1]]
+        middle = medians[episodes[-1][1]]
+        ratio = _fmt(values[at] / base if base else None)
+        if base == middle:
+            against = f"{ratio} times its running median of {_fmt(base)}"
+        else:
+            against = (
+                f"{ratio} times {_fmt(base)}, the least it is judged against (its running median is {_fmt(middle)})"
+            )
         summary = (
-            f"The gradient norm ({key}) reached {_fmt(values[at])} at step {_steps(steps[at])}, "
-            f"{_fmt(values[at] / base if base else None)} times its running median of {_fmt(base)}, for {need} or "
-            "more checks in a row."
+            f"The gradient norm ({key}) reached {_fmt(values[at])} at step {_steps(steps[at])}, {against}, for "
+            f"{need} or more checks in a row."
         )
-        evidence = {"series": [key], "values": {key: _wire(values[at]), "median": _wire(base)}}
+        evidence = {
+            "series": [key],
+            "values": {key: _wire(values[at]), "median": _wire(middle), "baseline": _wire(base)},
+        }
     else:
         assert grown is not None
         lo, hi, active = grown[0], grown[1], True
