@@ -8,6 +8,8 @@
     kaimei export RUN [--format jsonl|csv|parquet] [--out DIR]
     kaimei gc [--dry-run]                     # delete journals Kaimei already holds in full
     kaimei tensorboard [--follow] LOGDIR      # mirror TensorBoard event files, one run per subdirectory
+    kaimei import SOURCE TARGET               # copy past runs from W&B, MLflow, TensorBoard, Neptune, Comet, ClearML,
+                                              # Aim, CSV or JSON Lines, with their original timestamps
 """
 
 from __future__ import annotations
@@ -278,6 +280,43 @@ def cmd_tensorboard(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- import -----------------------------------------------------------------------------------------------------------
+
+
+def cmd_import(args: argparse.Namespace) -> int:
+    from .importers import import_runs, importer_for
+
+    options = {
+        "project": args.project,
+        "rate": args.rate,
+        "include_running": args.include_running or None,
+        "source_key": args.source_key,
+        "token": args.token,
+        "experiments": args.experiment,
+    }
+    importer = importer_for(args.source, args.target, **{k: v for k, v in options.items() if v is not None})
+    client = None
+    if not args.offline:
+        client = _client(args)
+        if not client._transport.api_key:
+            _print("No API key: set KAIMEI_API_KEY or run `kaimei login` first (or import --offline, then kaimei sync).")
+            return 1
+    results = import_runs(
+        importer,
+        project=args.project,
+        client=client,
+        dir=args.dir,
+        offline=args.offline,
+        limit=args.limit,
+        progress=not args.quiet,
+        say=_print,
+    )
+    failed = [r for r in results if r.outcome.startswith(("failed", "stopped"))]
+    copied = [r for r in results if r.outcome == "imported" or r.outcome.startswith("written")]
+    _print(f"{len(copied)} imported, {len(results) - len(copied) - len(failed)} skipped, {len(failed)} failed.")
+    return 1 if failed else 0
+
+
 # --- the parser ---------------------------------------------------------------------------------------------------------
 
 
@@ -340,6 +379,29 @@ def parser() -> argparse.ArgumentParser:
     api(tb)
     journals(tb)
     tb.set_defaults(func=cmd_tensorboard)
+
+    from .importers import SOURCES
+
+    imp = sub.add_parser("import", help="copy past runs from another tool, with their original timestamps")
+    imp.add_argument("source", choices=SOURCES)
+    imp.add_argument(
+        "target",
+        help="wandb: ENTITY/PROJECT[/RUN]; mlflow: an mlruns folder or a tracking server URL; tensorboard: a log "
+        "folder; neptune: an export folder; comet: WORKSPACE/PROJECT; clearml: a project; aim: a repo folder; "
+        "csv, jsonl: a file or folder",
+    )
+    imp.add_argument("--project", default=None, help="the Kaimei project (default: the source's project or experiment)")
+    imp.add_argument("--offline", action="store_true", help="write journals only; `kaimei sync` uploads them later")
+    imp.add_argument("--limit", type=int, default=None, help="import at most this many runs this time")
+    imp.add_argument("--rate", type=float, default=None, help="requests a second to the source (default 10; 5 for Comet, ClearML)")
+    imp.add_argument("--source-key", default=None, help="the source's API key (default: WANDB_API_KEY, COMET_API_KEY)")
+    imp.add_argument("--token", default=None, help="an MLflow server's token (default: MLFLOW_TRACKING_TOKEN)")
+    imp.add_argument("--experiment", action="append", default=None, help="MLflow: only this experiment (name or id; repeatable)")
+    imp.add_argument("--include-running", action="store_true", help="import runs still going, as stopped")
+    imp.add_argument("--quiet", action="store_true", help="no progress bars")
+    api(imp)
+    journals(imp)
+    imp.set_defaults(func=cmd_import)
     return top
 
 

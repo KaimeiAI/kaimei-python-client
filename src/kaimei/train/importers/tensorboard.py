@@ -11,6 +11,7 @@ handles the TFRecord framing and the protobuf fields for scalars, histograms, te
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import math
 import os
@@ -21,6 +22,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from .._util import atomic_write_json, log, read_json
 from .._values import BINS, QUANTILES
+from . import Distribution, File, Importer, Point, SourceRun
 
 EVENT_PREFIX = "events.out.tfevents."
 OFFSETS = "tensorboard.json"
@@ -329,7 +331,18 @@ def buckets_distribution(lefts: List[float], rights: List[float], counts: List[f
             a, b = max(left, edges[index]), min(right, edges[index + 1])
             if b > a:
                 binned[index] += c * (b - a) / (right - left)
-    return quantiles, (edges, [int(round(c)) for c in binned])
+    return quantiles, (edges, _whole(binned))
+
+
+def _whole(counts: List[float]) -> List[int]:
+    """Whole counts that add up to the rounded total (largest remainders first), so a few values spread over many
+    bins are not all rounded away."""
+    floors = [int(math.floor(c)) for c in counts]
+    left = int(round(sum(counts))) - sum(floors)
+    order = sorted(range(len(counts)), key=lambda i: counts[i] - floors[i], reverse=True)
+    for index in order[: max(0, left)]:
+        floors[index] += 1
+    return floors
 
 
 def histogram_distribution(histo: Dict[str, Any]) -> Tuple[List[float], Any]:
@@ -467,8 +480,98 @@ def mirror(
     return [item.run for item in mirrored.values()]
 
 
+class TensorBoardImporter(Importer):
+    """``kaimei import tensorboard LOGDIR``: every event directory under ``LOGDIR`` copied once, as a finished run
+    with its events' own steps and wall times (``source: "import"``). ``kaimei tensorboard --follow`` is the live
+    mirror instead."""
+
+    tool = "tensorboard"
+
+    def __init__(self, logdir: str, *, project: Optional[str] = None, **_ignored: Any) -> None:
+        self.root = Path(logdir).expanduser().resolve()
+        if not self.root.is_dir():
+            raise FileNotFoundError(f"{self.root} is not a directory.")
+        super().__init__(os.path.normcase(str(self.root)))
+        self.project = project
+
+    def runs(self) -> Iterator[SourceRun]:
+        for folder, files in event_dirs(self.root):
+            relative = folder.relative_to(self.root).as_posix()
+            name = self.root.name if relative in ("", ".") else f"{self.root.name}/{relative}"
+            config: Dict[str, Any] = {}
+            times = _event_times(files)
+            yield SourceRun(
+                tool=self.tool,
+                id=relative or ".",
+                name=name,
+                project=self.project or self.root.name,
+                config=config,
+                started_at=times[0],
+                ended_at=times[1],
+                framework="tensorboard",
+                items=functools.partial(_event_items, files, config),
+            )
+
+
+def _event_times(files: List[Path]) -> Tuple[Optional[int], Optional[int]]:
+    parse = parser()
+    first: Optional[int] = None
+    last: Optional[int] = None
+    for path in files:
+        for data, _end in read_records(path):
+            try:
+                event = parse(data)
+            except Exception:  # noqa: BLE001
+                continue
+            if event and event.get("wall_time"):
+                moment = int(float(event["wall_time"]) * 1000)
+                first = moment if first is None else min(first, moment)
+                last = moment if last is None else max(last, moment)
+    return first, last
+
+
+def _event_items(files: List[Path], config: Dict[str, Any]) -> Iterator[Any]:
+    parse = parser()
+    images = texts = 0
+    for path in files:
+        for data, _end in read_records(path):
+            try:
+                event = parse(data)
+            except Exception:  # noqa: BLE001
+                continue
+            if not event:
+                continue
+            step = int(event["step"])
+            when = int(float(event["wall_time"] or time.time()) * 1000)
+            for tag, kind, payload in event["values"]:
+                if kind == "scalar":
+                    yield Point(tag, step, float(payload), when)
+                elif kind == "histogram":
+                    quantiles, hist = histogram_distribution(payload)
+                    yield Distribution(tag, step, quantiles, hist, when)
+                elif kind == "buckets":
+                    lefts = [row[0] for row in payload]
+                    rights = [row[1] for row in payload]
+                    counts = [row[2] for row in payload]
+                    quantiles, hist = buckets_distribution(lefts, rights, counts)
+                    yield Distribution(tag, step, quantiles, hist, when)
+                elif kind == "text":
+                    texts += 1
+                    yield File(f"{tag}-{step}.txt", kind="text", key=tag, step=step, content=str(payload).encode("utf-8"),
+                               content_type="text/plain; charset=utf-8", time=when)
+                elif kind == "image":
+                    images += 1
+                    raw = bytes(payload)
+                    extension = ".png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else ".jpg" if raw[:3] == b"\xff\xd8\xff" else ".bin"
+                    content_type = {".png": "image/png", ".jpg": "image/jpeg"}.get(extension, "application/octet-stream")
+                    yield File(f"{tag}-{step}{extension}", kind="media", key=tag, step=step, content=raw, content_type=content_type, time=when)
+                elif kind == "hparams":
+                    config.update(payload)
+
+
 __all__ = [
     "Mirrored",
+    "TensorBoardImporter",
     "buckets_distribution",
     "crc32c",
     "event_dirs",
