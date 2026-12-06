@@ -907,6 +907,66 @@ Each adapter stops its framework's loop cleanly when the run is asked to stop (L
 trainer's `should_training_stop`, Keras's `stop_training`, a boosting callback's early stop). A plain loop checks
 `run.stop_requested`.
 
+### Inside the network: per-layer internals
+
+With `detail="standard"` (the default) every watched model gets per-layer statistics on a schedule: every 10 steps
+for the first 500, then every 50. Lightning, Hugging Face and Keras watch their model by themselves under
+`kaimei.autolog()`, and a plain PyTorch loop's optimizer is matched to the module it trains; otherwise call
+`run.watch(model, optimizer)`. Each measure is a layers × steps matrix (`layers/<measure>`, one column per
+parameter, or per module for activations), and distributions are `dist/<grad|weight|update|act>/<tensor>`.
+
+| `detail=` | What each capture records |
+| --- | --- |
+| `"metrics"` | nothing per layer (the module tree only) |
+| `"standard"` | gradient norm, weight norm, update ratio (size of the step over size of the weights), share of exactly-zero gradients, non-finite values; boosted trees: split gain by feature per round (`layers/tree_gain`); scikit-learn: coefficient norms (`layers/coef_norm`) |
+| `"full"` | adds distributions of gradients, weights and updates (9 quantiles each capture, 64-bin histograms every 10th), activations per module (mean, spread, share of zeros, share saturated for tanh and sigmoid, largest value), attention entropy per head, Adam moment norms and effective step size, loss scale, batch-norm drift |
+| `"max"` | adds per-example losses (a distribution, and the hardest examples by id: `run.batch_ids(ids)`) and the gradient noise scale; ignores the overhead budget |
+
+```python
+run = kaimei.init(project="credit-risk", detail="full")
+run.watch(model, optimizer, layers=["encoder.*", "head.*"])  # glob patterns; at most 2,000 tensors (max_tensors=)
+```
+
+Statistics are computed on the device in a few fused operations (`torch._foreach_norm` covers every tensor in one
+launch) and copied off asynchronously; a background thread turns them into numbers, so the training thread never
+waits. The update ratio keeps a copy of the weights on capture steps; `update="estimate"` reads it from SGD, Adam or
+AdamW state instead. An overhead governor compares each capture's cost with the step time, and past the budget
+(`overhead=0.03`) doubles the intervals and records a `governor` event; the run's summary says what capture cost.
+With data parallelism only rank 0 captures; with FSDP, FSDP2, tensor parallelism or ZeRO-3 each rank sums its shards
+and one all-reduce makes whole-tensor numbers. Keras models get the same with `kaimei.keras.instrument(model)` (by
+itself under autolog), and JAX with an Optax transformation that measures inside `jit`:
+
+```python
+tx = kaimei.jax.monitor(optax.adam(1e-3))   # gradients, weights and updates, on capture steps only
+```
+
+### Loss landscapes
+
+`run.landscape(...)` computes the loss surface around the model in your process, on fixed evaluation batches chosen
+by a seed (their fingerprint is stored with each result), and restores the weights exactly afterwards:
+
+```python
+loss = lambda model, batch: F.cross_entropy(model(batch[0]), batch[1])
+run.landscape("step-probe", every=1000, loss=loss, data=val_set)     # loss after 0.25 to 4 times the last update
+run.landscape("sharpness", every="epoch", loss=loss, data=val_set)   # top Hessian eigenvalue, beside 2 / lr
+run.landscape("trajectory", at="end", loss=loss, data=val_set)       # the path on its own plane, at finish()
+run.landscape("random-plane", loss=loss, data=val_set)               # now: a 31 × 31 grid, filter-normalised
+```
+
+| Kind | What it computes |
+| --- | --- |
+| `"random-plane"` | the loss on a grid over two random directions, normalised filter by filter (Li et al. 2018) |
+| `"trajectory"` (`"pca-plane"`) | up to 40 snapshots kept on disk in 16 bits during training; the plane of their two leading principal directions, the snapshots' exact positions on it, the share of movement it explains, and the grid |
+| `"line"` | the loss from `start` (`"init"`, a state dict or a file) to `end` (default: the weights at that moment) |
+| `"hessian"` | top eigenvalues (Lanczos), trace (Hutchinson) and spectral density (stochastic Lanczos quadrature) |
+| `"sharpness"`, `"noise-scale"`, `"step-probe"` | `landscape/sharpness` and `stability_line`, `landscape/noise_scale` (McCandlish et al. 2018), `landscape/step_probe/x<k>` series |
+
+Grids, lines and spectra are written to the journal and uploaded like everything else (offline runs send them with
+`kaimei sync`). `kaimei.train.landscape.calculate(kind, model, data, loss=...)` computes one without a run. Any model
+whose parameters can be read and set takes part: PyTorch modules, Keras models, JAX pytrees, scikit-learn
+coefficients, scipy-style vectors, or an object with `params()`, `set_params(arrays)` and `loss(batch)`. A landscape
+is a slice through two of millions of directions: an illustration, not a proof.
+
 ### The `kaimei` command
 
 ```bash
@@ -916,9 +976,15 @@ kaimei runs ls [--local]                      # runs in Kaimei, or the journals 
 kaimei export RUN --format parquet            # a run as JSON Lines, CSV or Parquet (pyarrow), from Kaimei or its journal
 kaimei gc [--dry-run]                         # delete journals Kaimei already holds in full
 kaimei tensorboard --follow ./runs            # mirror TensorBoard event files live, one run per subdirectory
+kaimei landscape --run RUN --checkpoints ./ckpt --loss train:loss_fn --data train:eval_batches --kind pca-plane
 ```
 
-`client.runs` lists, reads, updates, stops, deletes and exports runs from code that already holds a client.
+`kaimei landscape` computes a landscape from saved checkpoints on any machine and attaches it to a run: `--loss` is
+`loss_fn(params, batch)` over a checkpoint's parameter dict (or `loss_fn(model, batch)` with `--model
+module:make_model`), `--data` the evaluation data.
+
+`client.runs` lists, reads, updates, stops, deletes and exports runs from code that already holds a client, and
+reads per-layer matrices (`layers`), distributions and landscapes.
 
 ## Resources
 

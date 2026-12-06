@@ -37,6 +37,31 @@ training routes (`/v1/runs`); against an older one a run says so once and keeps 
   mirrored detectors to come (`kaimei.train.health`).
 - **The `kaimei` command**: `login`, `sync`, `runs ls [--local]`, `export --format jsonl|csv|parquet`, `gc` and
   `tensorboard [--follow]`.
+- **Per-layer internals** (phase 4) at `detail="standard"` and up, from `run.watch(model, optimizer, layers=,
+  detail=)` and, under `kaimei.autolog()`, the PyTorch (a plain loop's optimizer is matched to its module),
+  Lightning, Hugging Face and Keras adapters: gradient and weight norms, update ratios (`update="estimate"` reads
+  SGD, Adam or AdamW state instead of copying the weights), zero and non-finite shares as `layers/<measure>`
+  matrices; at `"full"` distributions (`dist/grad|weight|update|act/<tensor>`), activations, attention entropy,
+  optimizer state, loss scale and batch-norm drift; at `"max"` per-example losses (`train/example_loss`, hardest
+  examples as `hardest_examples` events, named by `run.batch_ids`) and the gradient noise scale. Every 10 steps to
+  500, then every 50; an overhead governor (`overhead=0.03`) doubles the intervals past its budget and records a
+  `governor` event. Statistics are computed on the device and read on a background thread. Rank 0 only under data
+  parallelism; one all-reduce of per-shard sums under FSDP, FSDP2, tensor parallelism and ZeRO-3.
+  `kaimei.keras.instrument(model)` (PyTorch backend through the PyTorch engine; JAX and TensorFlow inside the
+  compiled step) and `kaimei.jax.monitor()` (an Optax transformation measuring inside `jit`). XGBoost and LightGBM
+  add `layers/tree_gain` by feature; scikit-learn's `partial_fit` adds `layers/coef_norm`. The client's `non_finite`
+  check names the tensor a non-finite gradient or weight first appeared in. `kaimei export` writes the matrices
+  (`layers/<measure>.csv`) and landscapes.
+- **Loss landscapes** (phase 5): `run.landscape(kind, every=, at=, ...)` for `random-plane` (filter-normalised
+  directions), `trajectory`/`pca-plane` (up to 40 snapshots on disk in 16 bits, Gram matrix streamed in chunks,
+  exact projections and explained variance), `line`, `hessian` (Lanczos top eigenvalues, Hutchinson trace, stochastic
+  Lanczos quadrature density), `sharpness` with `landscape/stability_line` (2 / lr), `noise-scale` and `step-probe`,
+  on fixed evaluation batches chosen by seed with a stored fingerprint, weights and buffers restored bit for bit.
+  Grids, lines and spectra go to `POST /v1/runs/{id}/landscapes` through the journal (with an `Idempotency-Key`, so
+  a resend is stored once; refused ones never hold up the rest); offline runs send them with `kaimei sync`.
+  `kaimei.train.landscape` works without a run (`calculate`), with PyTorch, Keras, JAX, scikit-learn, scipy-style
+  vectors or any object with `params()`, `set_params()` and `loss()`; `kaimei landscape` computes one from saved
+  checkpoints. `client.runs.layers`, `distributions`, `landscapes`, `landscape` and `create_landscape`.
 - `client.runs`: `list`, `iterate`, `get`, `update`, `stop`, `delete`, `export`, `series`, `points`, `events`,
   `logs`, `findings`, `compare`.
 
