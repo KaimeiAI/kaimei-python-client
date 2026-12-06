@@ -50,8 +50,10 @@ T_ITEMS = 4
 T_PATCH = 5
 T_FILE = 6
 T_FINISH = 7
-#: Records that are their own request (PATCH, a file upload, finish) rather than part of a batch.
-BARRIERS = frozenset({T_PATCH, T_FILE, T_FINISH})
+#: A landscape (contract §7), sent by itself to ``POST /v1/runs/{id}/landscapes``. (8 and 9 are left for phase 6.)
+T_LANDSCAPE = 10
+#: Records that are their own request (PATCH, a file upload, a landscape, finish) rather than part of a batch.
+BARRIERS = frozenset({T_PATCH, T_FILE, T_FINISH, T_LANDSCAPE})
 TYPE_NAMES = {
     T_SCALARS: "scalars",
     T_DISTS: "distributions",
@@ -60,6 +62,7 @@ TYPE_NAMES = {
     T_PATCH: "patch",
     T_FILE: "file",
     T_FINISH: "finish",
+    T_LANDSCAPE: "landscape",
 }
 
 F_ZLIB = 1
@@ -459,6 +462,7 @@ __all__ = [
     "T_FILE",
     "T_FINISH",
     "T_ITEMS",
+    "T_LANDSCAPE",
     "T_MATRIX",
     "T_PATCH",
     "T_SCALARS",

@@ -33,6 +33,7 @@ from .journal import (
     T_FILE,
     T_FINISH,
     T_ITEMS,
+    T_LANDSCAPE,
     T_MATRIX,
     T_PATCH,
     T_SCALARS,
@@ -441,12 +442,14 @@ class Uploader:
             data = None
         return response.status_code, data, response.headers
 
-    def _send_json(self, method: str, path: str, body: Any) -> Tuple[int, Any, Mapping[str, str]]:
+    def _send_json(
+        self, method: str, path: str, body: Any, extra: Optional[Mapping[str, str]] = None
+    ) -> Tuple[int, Any, Mapping[str, str]]:
         try:
             raw = json.dumps(body, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
         except (ValueError, TypeError):
             raw = json.dumps(json_safe(body), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", **dict(extra or {})}
         if self._gzip and len(raw) > GZIP_ABOVE:
             raw = gzip.compress(raw, 6)
             headers["Content-Encoding"] = "gzip"
@@ -454,7 +457,7 @@ class Uploader:
         if status in (400, 415) and "Content-Encoding" in headers and not _error(data).get("param"):
             # A server that can't read gzip: say it plainly from now on.
             self._gzip = False
-            return self._send_json(method, path, body)
+            return self._send_json(method, path, body, extra)
         return status, data, answer
 
     def _contact(self) -> None:
@@ -713,6 +716,8 @@ class Uploader:
                 status = 200
         elif record.type == T_FILE:
             status, data, headers = self._send_file(record)
+        elif record.type == T_LANDSCAPE:
+            status, data, headers = self._send_landscape(record)
         elif record.type == T_FINISH:
             body = dict(record.header)
             if pending.get("no_model"):
@@ -776,6 +781,30 @@ class Uploader:
                 )
             return 200, None, {}
         return status, data, answer
+
+    def _send_landscape(self, record: Record) -> Tuple[int, Any, Mapping[str, str]]:
+        """``POST /v1/runs/{id}/landscapes`` (contract §7). One Kaimei won't take (over the plan's landscapes, too
+        large, or an API without the route) is said once and stays in the journal; it never holds up the rest."""
+        body = record.header if isinstance(record.header, dict) else {}
+        # Its place in the journal names it, so a resend (an answer lost on the way back) is stored once.
+        key = {"Idempotency-Key": f"{self.run_id}.{self.writer}.lsc.{record.start[0]}.{record.start[1]}"}
+        status, data, headers = self._send_json("POST", f"/v1/runs/{self.run_id}/landscapes", body, key)
+        err = _error(data)
+        code = err.get("code")
+        no_route = status in (404, 405) and code != "run_not_found"
+        refused = status in (400, 413, 422) or (status == 403 and code == "quota_exceeded") or no_route
+        if refused:
+            if self._said(f"landscape-refused:{status}:{code}"):
+                reason = "this Kaimei API has no landscape routes yet" if no_route else (err.get("message") or f"HTTP {status}")
+                log.warning(
+                    "Kaimei: refused a %s landscape of run %s (%s); it stays in the journal at %s.",
+                    body.get("kind"),
+                    self.run_id,
+                    reason,
+                    self.dir,
+                )
+            return 200, None, {}
+        return status, data, headers
 
     # --- driving it ----------------------------------------------------------------------------------------------------
 

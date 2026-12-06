@@ -118,3 +118,36 @@ class Runs(Resource):
         """One or more series across up to 100 runs, on one step axis."""
         params: Mapping[str, Any] = compact({"runs": _csv(runs), "keys": _csv(keys), "points": points}) or {}
         return self._get("/v1/runs/compare/points", params)
+
+    def layers(
+        self,
+        run_id: str,
+        key: str = "layers/grad_norm",
+        *,
+        start: Optional[int] = None,
+        end: Optional[int] = None,
+        rows: Optional[int] = None,
+        agg: Optional[str] = None,
+    ) -> APIObject:
+        """A per-layer matrix (captures × layers), downsampled to at most ``rows`` captures by ``agg``
+        (``mean``, ``max`` or ``last``)."""
+        params = {"key": key, "from": start, "to": end, "rows": rows, "agg": agg}
+        return self._get(f"/v1/runs/{run_id}/layers", compact(params))
+
+    def distributions(
+        self, run_id: str, key: str, *, start: Optional[int] = None, end: Optional[int] = None, points: Optional[int] = None
+    ) -> APIObject:
+        """A distribution series: its 9 quantiles per step, and its histograms."""
+        params = {"key": key, "from": start, "to": end, "points": points}
+        return self._get(f"/v1/runs/{run_id}/distributions", compact(params))
+
+    def landscapes(self, run_id: str) -> Any:
+        """The run's landscapes (metadata; ``landscape(run_id, id)`` has the grid)."""
+        return self._get(f"/v1/runs/{run_id}/landscapes")
+
+    def landscape(self, run_id: str, landscape_id: str) -> APIObject:
+        return self._get(f"/v1/runs/{run_id}/landscapes/{landscape_id}")
+
+    def create_landscape(self, run_id: str, body: Mapping[str, Any]) -> APIObject:
+        """Attach a landscape computed elsewhere (``kaimei.train.landscape.calculate`` makes the body)."""
+        return self._post(f"/v1/runs/{run_id}/landscapes", dict(body))

@@ -71,6 +71,7 @@ from .journal import (
     T_FILE,
     T_FINISH,
     T_ITEMS,
+    T_LANDSCAPE,
     T_PATCH,
     T_SCALARS,
     JournalReader,
@@ -79,6 +80,7 @@ from .journal import (
     dists_record,
     is_journal,
     json_record,
+    matrix_record,
     read_manifest,
     scalars_record,
     write_manifest,
@@ -360,6 +362,8 @@ class Run(Listener):
         self._last_fsync = time.monotonic()
         self._dirty = False
         self._models: List[Any] = []
+        self._batch_ids: Any = None
+        self._landscapes: Any = None
         self.config = Config(self, cfg if not self._resumed else manifest["create"].get("config") or {})
         self.summary = Summary(self)
         if self._resumed:
@@ -571,6 +575,7 @@ class Run(Listener):
                 warn_once(f"skip:{key}:{got}", "Kaimei: %s is a %s, which log can't record; skipped.", key, got)
                 continue
             entries.append((key, kind, got))
+        epoch_moved = False
         with self._lock:
             at = self._step if step is None else int(step)
             if len(self._items) > MAX_PENDING:
@@ -594,12 +599,24 @@ class Run(Listener):
                     self._epoch = got
                     shown = int(got) if float(got).is_integer() else got
                     self._items.append(("e", {"kind": "epoch", "step": at, "time": moment, "payload": {"epoch": shown}}))
+                    epoch_moved = True
             if step is not None and (user or move):
                 self._step = max(self._step, at)
             elif step is None and commit and user and self._driver is None:
                 self._step = at + 1
         if len(self._items) > 50_000:
             _JOURNAL.wake()
+        if epoch_moved:
+            self._epoch_moved(at)
+
+    def _epoch_moved(self, step: int) -> None:
+        """An epoch ended: landscapes scheduled by epoch run now (on the training thread, outside the run's lock)."""
+        scheduler = self._landscapes
+        if scheduler is not None:
+            try:
+                scheduler.on_epoch(step)
+            except Exception:  # noqa: BLE001
+                logger.debug("Kaimei: an epoch's landscape failed.", exc_info=True)
 
     def _log_internal(
         self,
@@ -622,10 +639,15 @@ class Run(Listener):
         with self._lock:
             if self._closed and item[0] not in ("x",):
                 return
-            if len(self._items) > MAX_PENDING and item[0] in ("s", "a", "q", "m", "c"):
+            if len(self._items) > MAX_PENDING and item[0] in ("s", "a", "q", "m", "c", "K"):
                 self._dropped += 1
                 return
             self._items.append(item)
+
+    def _capture(self, resolve: Callable[[], Dict[str, Any]]) -> None:
+        """For capture engines: one capture, read on the journal thread (see ``capture.internals.emit``)."""
+        if self._log_rank:
+            self._append(("K", resolve))
 
     def _patch(self, changes: Mapping[str, Any]) -> None:
         self._append(("p", json_safe(dict(changes))))
@@ -672,6 +694,9 @@ class Run(Listener):
             self._append(("e", {"kind": kind, "step": at, "time": now_ms(), "payload": json_safe(payload)}))
         except Exception:  # noqa: BLE001
             logger.debug("Kaimei: event failed.", exc_info=True)
+            return
+        if kind == "epoch":
+            self._epoch_moved(at)
 
     def note(self, text: str) -> None:
         """A note on the timeline at the current step."""
@@ -718,9 +743,23 @@ class Run(Listener):
             logger.debug("Kaimei: dataset failed.", exc_info=True)
             return None
 
-    def watch(self, model: Any, optimizer: Any = None) -> None:
-        """Record ``model``'s module tree (names, types and shapes, never weights). Per-layer internals for watched
-        models arrive with ``detail=`` capture in a later release."""
+    def watch(
+        self,
+        model: Any,
+        optimizer: Any = None,
+        layers: Union[None, str, Sequence[str]] = None,
+        detail: Optional[str] = None,
+        **options: Any,
+    ) -> Any:
+        """Record ``model``'s module tree (names, types and shapes, never weights) and, unless the run's ``detail``
+        (or ``detail=`` here) is ``"metrics"``, capture per-layer internals on a schedule: gradient and weight norms,
+        update ratios, zero and non-finite shares at ``"standard"``; distributions, activations, attention entropy,
+        optimizer state and batch-norm drift at ``"full"``; per-example losses and the gradient noise scale at
+        ``"max"``. PyTorch modules, Keras models and scikit-learn estimators; ``optimizer`` is found by itself when
+        left out. ``layers=`` takes glob patterns (``"encoder.*"``). Options: ``every=50`` (steps between captures
+        after the first 500, which are every 10), ``overhead=0.03`` (the governor's budget), ``max_tensors=2000``,
+        ``update="exact"`` or ``"estimate"`` (no copy of the weights: the update is read from SGD, Adam or AdamW
+        state), ``scaler=`` (a ``GradScaler``, for the loss scale). Returns the capture engine, or None."""
         try:
             tree = module_tree(model)
             if tree is not None:
@@ -728,6 +767,39 @@ class Run(Listener):
             self._models.append((model, optimizer))
         except Exception:  # noqa: BLE001
             logger.debug("Kaimei: watch failed.", exc_info=True)
+        from .capture import internals
+
+        internals.level(detail)  # a wrong level is the caller's to hear about
+        try:
+            return internals.start(self, model, optimizer, detail=detail, layers=layers, **options)
+        except Exception:  # noqa: BLE001
+            logger.debug("Kaimei: starting the capture failed.", exc_info=True)
+            return None
+
+    def batch_ids(self, ids: Any) -> None:
+        """The dataset ids of the examples in the current batch, so ``detail="max"`` captures name the hardest
+        examples by id (without it they are named by their position in the batch)."""
+        self._batch_ids = ids
+
+    def landscape(
+        self,
+        kind: str,
+        *,
+        every: Union[None, int, str] = None,
+        at: Optional[str] = None,
+        **options: Any,
+    ) -> Any:
+        """The loss landscape around the model (see :mod:`kaimei.train.landscape`). ``kind`` is ``"pca-plane"``
+        (alias ``"trajectory"``), ``"random-plane"``, ``"line"``, ``"hessian"``, ``"sharpness"``, ``"noise-scale"``
+        or ``"step-probe"``. Without ``every`` or ``at`` it is computed now and returned; ``every=1000`` (steps) or
+        ``every="epoch"`` computes it on schedule; ``at="end"`` when the run finishes (a trajectory collects its
+        snapshots meanwhile). Options: ``model``, ``loss`` (``loss(model, batch)``), ``data`` (evaluation data, from
+        which ``batches`` fixed batches are chosen by ``seed``), ``optimizer``, ``resolution=31``, ``ranges``,
+        ``layers``, ``metrics``. Grids and lines go to Kaimei as landscapes; sharpness, noise scale and step probes as
+        ``landscape/*`` series."""
+        from .landscape.schedule import landscape as _landscape
+
+        return _landscape(self, kind, every=every, at=at, **options)
 
     def checkpoint(self, model: Any = None, label: Optional[str] = None, upload: str = "none", **metrics: Any) -> None:
         """Mark a checkpoint on the timeline with its metrics. Uploading checkpoint structures comes in a later
@@ -845,14 +917,20 @@ class Run(Listener):
                 items[i] = (tag, key, step, moment, value)
         scalars: Dict[str, Tuple[List[int], List[int], List[float]]] = {}
         dists: List[Dict[str, Any]] = []
+        matrices: List[Tuple[str, List[str], int, int, List[float]]] = []
         media: List[tuple] = []
         lists: Dict[str, List[Any]] = {"events": [], "console": [], "findings": [], "defines": []}
         summary: Dict[str, Any] = {}
         patch: Dict[str, Any] = {}
+        landscapes: List[Dict[str, Any]] = []
         finish: Optional[Dict[str, Any]] = None
         for item in items:
             tag = item[0]
-            if tag == "s":
+            if tag == "K":
+                self._unpack_capture(item[1], scalars, dists, matrices, lists)
+            elif tag == "L":
+                landscapes.append(item[1])
+            elif tag == "s":
                 entry = scalars.get(item[1])
                 if entry is None:
                     entry = scalars[item[1]] = ([], [], [])
@@ -885,20 +963,24 @@ class Run(Listener):
                 _merge_patch(patch, item[1])
             elif tag == "x":
                 finish = item[1]
-        if scalars:
-            checked = self._health.check(scalars)
+        if scalars or matrices:
+            checked = self._health.check(_health_view(scalars, matrices))
             if checked:
                 lists["findings"].extend(checked)
                 found.extend(checked)
         records: List[bytes] = []
         if scalars:
             records.extend(_scalar_records(scalars))
+        if matrices:
+            records.extend(_matrix_records(matrices))
         for start in range(0, len(dists), 100):
             records.append(dists_record(dists[start : start + 100]))
         if any(lists.values()) or summary:
             records.extend(_item_records(lists, summary))
         if patch:
             records.append(json_record(T_PATCH, json_safe(patch)))
+        for body in landscapes:
+            records.append(json_record(T_LANDSCAPE, json_safe(body)))
         for item in media:
             record = self._file_record(item)
             if record is not None:
@@ -906,6 +988,48 @@ class Run(Listener):
         if finish is not None:
             records.append(json_record(T_FINISH, json_safe(finish)))
         return records
+
+    def _unpack_capture(
+        self,
+        resolve: Callable[[], Dict[str, Any]],
+        scalars: Dict[str, Tuple[List[int], List[int], List[float]]],
+        dists: List[Dict[str, Any]],
+        matrices: List[Tuple[str, List[str], int, int, List[float]]],
+        lists: Dict[str, List[Any]],
+    ) -> None:
+        """Read one capture's numbers (here, on the journal thread) into this flush's records."""
+        try:
+            got = resolve()
+        except Exception as exc:  # noqa: BLE001 - a capture that can't be read is skipped, never fatal
+            warn_once(f"capture-read:{type(exc).__name__}", "Kaimei: a per-layer capture couldn't be read: %s", exc)
+            return
+        for key, step, moment, value in got.get("scalars") or []:
+            entry = scalars.get(key)
+            if entry is None:
+                entry = scalars[key] = ([], [], [])
+            entry[0].append(int(step))
+            entry[1].append(int(moment))
+            entry[2].append(float(value))
+        for key, step, moment, quantiles, hist in got.get("dists") or []:
+            dists.append({"key": key, "step": step, "time": moment, "quantiles": quantiles, "hist": hist})
+        matrices.extend(got.get("matrices") or [])
+        lists["events"].extend(got.get("events") or [])
+
+    def _before_end(self) -> None:
+        """What the run's end computes first: landscapes asked for ``at="end"``; then the capture engines stop and
+        say what they cost."""
+        scheduler = getattr(self, "_landscapes", None)
+        if scheduler is not None:
+            try:
+                scheduler.at_end()
+            except Exception:  # noqa: BLE001
+                logger.warning("Kaimei: a landscape for the run's end failed.", exc_info=True)
+        try:
+            from .capture.internals import stop_all
+
+            stop_all(self)
+        except Exception:  # noqa: BLE001
+            logger.debug("Kaimei: stopping the capture engines failed.", exc_info=True)
 
     def _file_record(self, item: tuple) -> Optional[bytes]:
         _tag, key, step, moment, media = item
@@ -978,6 +1102,7 @@ class Run(Listener):
             if status not in RUN_STATUSES:
                 warn_once(f"status:{status}", "Kaimei: %r isn't a run status; finishing as finished.", status)
                 status = "finished"
+            self._before_end()
             if summary:
                 self.summary.update(summary)
             exit_body = _exit or {"code": int(exit_code or 0), "exception": None, "message": None, "traceback": None}
@@ -1110,6 +1235,46 @@ def _scalar_records(scalars: Mapping[str, Tuple[List[int], List[int], List[float
     if batch:
         out.append(scalars_record(batch))
     return out
+
+
+def _matrix_records(rows: Sequence[Tuple[str, List[str], int, int, List[float]]]) -> List[bytes]:
+    """Capture rows as matrix records: rows of one key and one column list together, at most ``RECORD_POINTS``
+    cells a record (and at least one row)."""
+    groups: Dict[Tuple[str, Tuple[str, ...]], Tuple[List[int], List[int], List[List[float]]]] = {}
+    for key, layers, step, moment, values in rows:
+        entry = groups.get((key, tuple(layers)))
+        if entry is None:
+            entry = groups[(key, tuple(layers))] = ([], [], [])
+        entry[0].append(int(step))
+        entry[1].append(int(moment))
+        entry[2].append([float(v) for v in values])
+    out: List[bytes] = []
+    for (name, columns), (steps, times, table) in groups.items():
+        per = max(1, RECORD_POINTS // max(1, len(columns)))
+        for start in range(0, len(steps), per):
+            out.append(
+                matrix_record(name, list(columns), steps[start : start + per], times[start : start + per], table[start : start + per])
+            )
+    return out
+
+
+def _health_view(
+    scalars: Dict[str, Tuple[List[int], List[int], List[float]]],
+    matrices: Sequence[Tuple[str, List[str], int, int, List[float]]],
+) -> Dict[str, Tuple[List[int], List[int], List[float]]]:
+    """The scalars the client's detectors see, plus, for a capture that found non-finite values, the first tensor
+    holding them as ``layers/nonfinite/<tensor>`` (so the non_finite check names where it started)."""
+    view = scalars
+    for key, layers, step, moment, values in matrices:
+        if key != "layers/nonfinite":
+            continue
+        for name, value in zip(layers, values):
+            if value > 0:
+                if view is scalars:
+                    view = dict(scalars)
+                view.setdefault(f"layers/nonfinite/{name}", ([int(step)], [int(moment)], [float(value)]))
+                break
+    return view
 
 
 def _item_records(lists: Dict[str, List[Any]], summary: Dict[str, Any]) -> List[bytes]:
