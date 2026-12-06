@@ -121,6 +121,8 @@ def test_line_between_two_points() -> None:
             p.copy_(a)
     assert body["line"]["loss"][1] == pytest.approx(middle, abs=1e-9)
     assert body["line"]["loss"][0] == pytest.approx(loss(model, data).item(), abs=1e-9)
+    # Contract §7: a line's resolution is [points]. The API refuses [points, 1] (found end to end).
+    assert body["resolution"] == [3]
 
 
 # --- the trajectory plane ---------------------------------------------------------------------------------------------------

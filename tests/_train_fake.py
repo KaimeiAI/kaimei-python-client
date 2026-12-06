@@ -435,6 +435,9 @@ class FakeKaimei:
             nx, ny = body["resolution"]
             if len(grid["x"]) != nx or len(grid["y"]) != ny or len(grid["loss"]) != ny or any(len(row) != nx for row in grid["loss"]):
                 return _error(400, "invalid_landscape", "grid shape", param="grid")
+        elif body.get("line") is not None and body.get("resolution") not in (None, [len(body["line"]["alpha"])]):
+            # As the API: a line's resolution is [points].
+            return _error(400, "invalid_landscape", "resolution", param="resolution")
         if self.quota_landscapes is not None and len(run["landscapes"]) >= self.quota_landscapes:
             return 403, {}, {"error": {"type": "permission_error", "code": "quota_exceeded", "message": "Landscapes per run used up.", "param": "training_landscapes", "details": {"used": len(run["landscapes"]), "limit": self.quota_landscapes, "plan": "free"}}}
         stored = dict(body, object="landscape", id=f"lsc_{len(run['landscapes']) + 1}")

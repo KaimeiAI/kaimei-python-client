@@ -460,7 +460,8 @@ def compute(
         points = [float(v) for v in alphas] if alphas is not None else axis(0.0, 1.0, LINE_POINTS)
         losses, along = line(model, a, b, points, data, metrics)
         body.update(
-            resolution=[len(points), 1],
+            # Contract §7: a line's resolution is [points]; the API refuses [points, 1].
+            resolution=[len(points)],
             line={"alpha": points, "loss": losses, "metrics": along, "from_step": from_step, "to_step": to_step, "other_run": other_run},
         )
     elif kind == "hessian":
