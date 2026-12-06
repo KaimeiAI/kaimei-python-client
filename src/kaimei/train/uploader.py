@@ -13,6 +13,7 @@ every point, and the uploader backs off and catches up (or ``kaimei sync`` sends
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import random
 import re
@@ -67,7 +68,11 @@ ACKS = "acks.log"
 
 SENT, IDLE, WAIT, DONE = "sent", "idle", "wait", "done"
 _SECTIONS = ("scalars", "matrices", "distributions", "events", "console", "findings", "defines")
-_PARAM_RE = re.compile(r"(scalars|matrices|distributions|events|console|findings|defines)\W+(\d+)")
+_SERIES = ("scalars", "matrices", "distributions")
+_PARAM_RE = re.compile(r"(scalars|matrices|distributions|events|console|findings|defines)\W+(\d+)(.*)")
+#: Parts of one batch left out before the batch itself is halved, and series keys a run remembers Kaimei refusing.
+MAX_DROPS = 200
+MAX_REFUSED = 1000
 
 
 class _Retry(Exception):
@@ -169,6 +174,86 @@ def _items_in(record: Record) -> int:
     return sum(len(record.header.get(name) or []) for name in ("events", "console", "findings", "defines"))
 
 
+# --- parts Kaimei refused ------------------------------------------------------------------------------------------
+#
+# A refused part is ``[section, "key", series key]`` (every item of that key in the section) or ``[section, "item",
+# digest]`` (one item, by its content), or ``["summary", "", ""]``. Never an index: a batch sent again is built
+# afresh, so an index into one that already left something out names a different item.
+
+
+def _is_drop(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) == 3
+        and all(isinstance(part, str) for part in value)
+        and (value[0] == "summary" or (value[0] in _SECTIONS and value[1] in ("key", "item")))
+    )
+
+
+def _digest(item: Any) -> str:
+    raw = json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _leave_out(body: Dict[str, Any], drops: List[Any]) -> None:
+    """Remove the refused parts from a batch body (in place)."""
+    keys: Dict[str, set] = {}
+    items: Dict[str, set] = {}
+    for drop in drops:
+        if not _is_drop(drop):
+            continue  # a part saved by an older client (an index): Kaimei names it again if it still refuses it
+        if drop[0] == "summary":
+            body.pop("summary", None)
+        else:
+            (keys if drop[1] == "key" else items).setdefault(drop[0], set()).add(drop[2])
+    for section in _SECTIONS:
+        named, digests = keys.get(section, set()), items.get(section, set())
+        if not named and not digests:
+            continue
+        body[section] = [
+            item
+            for item in body.get(section) or []
+            if not (isinstance(item, dict) and item.get("key") in named) and not (digests and _digest(item) in digests)
+        ]
+
+
+def _named_part(param: str, body: Dict[str, Any]) -> Optional[Tuple[List[str], bool]]:
+    """What a refusal's ``param`` names in the body that was sent, and whether later batches leave it out too (a
+    series key that is too long, or a series sent as another kind than the run's). None when it names nothing."""
+    holding = [s for s in _SERIES if any(isinstance(i, dict) and i.get("key") == param for i in body.get(s) or [])]
+    if param and holding:
+        # A series sent as another kind than the one it holds (Kaimei names the key). In one section, all of its
+        # points in the batch are of the wrong kind, now and later; in two, the section with fewer of them goes
+        # first, for this batch only, and Kaimei names the key again if the other one was the wrong kind.
+        section = min(holding, key=lambda s: _points_of(body, s, param))
+        return [section, "key", param], len(holding) == 1
+    match = _PARAM_RE.match(param)
+    if match:
+        section, index, rest = match.group(1), int(match.group(2)), match.group(3)
+        listed = body.get(section) or []
+        if index >= len(listed) or not isinstance(listed[index], dict):
+            return None
+        item = listed[index]
+        if section in ("scalars", "distributions"):
+            # One item per key in these sections: the item is the key's points in this batch.
+            return [section, "key", str(item.get("key"))], ".key" in rest
+        if section == "matrices" and ".key" in rest:
+            return [section, "key", str(item.get("key"))], True
+        return [section, "item", _digest(item)], False
+    if "summary" in param:
+        return ["summary", "", ""], False
+    return None
+
+
+def _points_of(body: Dict[str, Any], section: str, key: str) -> int:
+    total = 0
+    for item in body.get(section) or []:
+        if isinstance(item, dict) and item.get("key") == key:
+            rows = item.get("step") or []
+            total += len(rows) * (len(item.get("layers") or []) if section == "matrices" else 1)
+    return total
+
+
 class Listener:
     """What a run hears from its uploader."""
 
@@ -245,6 +330,9 @@ class Uploader:
             "points": int(raw.get("points") or 0),
             # Kaimei's ids for this journal's probe sets and checkpoints (see kaimei.train.checkpoints).
             "understanding": raw.get("understanding") if isinstance(raw.get("understanding"), dict) else {},
+            # Series Kaimei won't take in this run ([section, "key", key]: a key too long, or of another kind than
+            # the series holds), left out of every later batch without asking again.
+            "refused": [d for d in raw.get("refused") or [] if _is_drop(d)][:MAX_REFUSED],
         }
 
     def _save(self) -> None:
@@ -608,14 +696,7 @@ class Uploader:
         body, points = build_body(
             records, writer=self.writer, seq=int(pending["seq"]), manifest=self.manifest, heartbeat=live
         )
-        for dropped in pending.get("drop") or []:
-            section, _, index = str(dropped).partition(".")
-            if section == "summary":
-                body.pop("summary", None)
-            elif section in body and index.isdigit() and int(index) < len(body[section]):
-                body[section][int(index)] = None
-        for section in _SECTIONS:
-            body[section] = [item for item in body[section] if item is not None]
+        _leave_out(body, list(self.state.get("refused") or []) + list(pending.get("drop") or []))
         status, data, headers = self._send_json("POST", f"/v1/runs/{self.run_id}/records", body)
         if status == 200:
             self.state["acked"] = list(pending["end"])
@@ -640,7 +721,7 @@ class Uploader:
             self._shrink(pending, records)
             return
         if status in (400, 422):
-            self._refuse_part(pending, err, points)
+            self._refuse_part(pending, err, points, body, records)
             return
         self._refused(status, data, headers)
 
@@ -677,19 +758,26 @@ class Uploader:
             return
         half = records[: len(records) // 2]
         pending["end"] = list(half[-1].end)
-        pending["drop"] = []
         self.cap = max(50, self.cap // 2)
         self._save()
 
-    def _refuse_part(self, pending: Dict[str, Any], err: Dict[str, Any], points: int) -> None:
+    def _refuse_part(
+        self, pending: Dict[str, Any], err: Dict[str, Any], points: int, body: Dict[str, Any], records: List[Record]
+    ) -> None:
+        """Kaimei refused something in the batch it was sent (``body``): leave out what it named, by its series key
+        (or, for an event, a console line, a finding or a definition, by its content), and send the rest. What it
+        names nothing of is found by halving the batch, so only the one record it won't take stays behind."""
         param = str(err.get("param") or "")
-        match = _PARAM_RE.search(param)
+        found = _named_part(param, body)
         drops = pending.setdefault("drop", [])
-        part = f"{match.group(1)}.{match.group(2)}" if match else ("summary" if "summary" in param else None)
-        if part is not None and part not in drops and len(drops) < 25:
+        if found is not None and found[0] not in drops and len(drops) < MAX_DROPS:
+            part, remember = found
             drops.append(part)
+            refused = self.state.setdefault("refused", [])
+            if remember and part not in refused and len(refused) < MAX_REFUSED:
+                refused.append(part)
             self._save()
-            if self._said(f"refused:{part.split('.')[0]}"):
+            if self._said(f"refused:{part[0]}:{part[2] if part[1] == 'key' else ''}"):
                 log.warning(
                     "Kaimei: refused part of run %s's batch (%s: %s); sending the rest without it.",
                     self.run_id,
@@ -697,8 +785,13 @@ class Uploader:
                     err.get("message"),
                 )
             return
+        if len(records) > 1:
+            half = records[: len(records) // 2]
+            pending["end"] = list(half[-1].end)
+            self._save()
+            return
         log.warning(
-            "Kaimei: refused a batch of run %s (%s); its %d points stay in the journal at %s.",
+            "Kaimei: refused a journal record of run %s (%s); its %d points stay in the journal at %s.",
             self.run_id,
             err.get("message") or param or "invalid",
             points,
