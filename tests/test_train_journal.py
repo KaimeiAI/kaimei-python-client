@@ -9,6 +9,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -181,11 +182,17 @@ def test_a_killed_process_leaves_a_readable_journal_that_uploads_once(tmp_path: 
 
     # The writer is dead (its lock goes stale); `kaimei sync` sends everything and says the run crashed.
     os.utime(directory / "writer.lock", (time.time() - 3600, time.time() - 3600))
+    died = max(p.stat().st_mtime for p in directory.glob("seg-*.kmj"))
+    for segment in directory.glob("seg-*.kmj"):  # the process died an hour before anyone synced it
+        os.utime(segment, (died - 3600, died - 3600))
     client = fake.client()
     result = sync_journal(directory, client, progress=False)
     assert result.outcome == "uploaded"
     assert fake.steps(run_id, "train/loss") == steps
     assert fake.runs[run_id]["status"] == "crashed"
+    # It ended when its journal was last written, not when it was synced.
+    ended = datetime.fromisoformat(fake.runs[run_id]["finish"]["ended_at"]).timestamp()
+    assert abs(ended - (died - 3600)) < 2
     assert fake.runs[run_id]["create"]["sync"] == "offline"
     # Syncing again sends nothing twice.
     batches = fake.runs[run_id]["batches"]

@@ -22,6 +22,8 @@ from .journal import (
     is_journal,
     json_record,
     read_manifest,
+    segment_name,
+    segments,
 )
 from .uploader import Progress, Uploader
 
@@ -108,10 +110,24 @@ def sync_journal(
         uploader.lock.release()
 
 
+def last_written(directory: Path) -> Optional[float]:
+    """When the journal was last written (epoch ms): its newest segment's modification time. The journal is flushed
+    every second, so for a process that died this is within a second of its end."""
+    times = []
+    for index in segments(directory):
+        try:
+            times.append((directory / segment_name(index)).stat().st_mtime * 1000.0)
+        except OSError:
+            continue
+    return max(times) if times else None
+
+
 def _finish_crashed(directory: Path) -> None:
     body = {
         "status": "crashed",
-        "ended_at": iso(),
+        # When the process stopped writing, not when someone synced it: a run synced the next day trained for
+        # minutes, not a day (found end to end: a run killed after 15 s showed 3 minutes, the wait for the sync).
+        "ended_at": iso(last_written(directory)),
         "exit": {
             "code": None,
             "exception": None,
