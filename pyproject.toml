@@ -36,6 +36,9 @@ images = ["numpy>=1.24", "pillow>=9"]
 # The converters are the frameworks' own (torch's exporter, skl2onnx, tf2onnx) and are installed with them, except
 # onnxscript: torch's newer exporter needs it, and Hugging Face language models and encoders only export through it.
 onnx = ["numpy>=1.24", "onnx>=1.17", "onnxscript>=0.7.2"]
+# Training monitoring: hardware load (psutil; GPUs through NVML) and distributions of logged arrays (numpy). The core
+# training client needs neither; pyarrow is only for `kaimei export --format parquet`.
+train = ["numpy>=1.24", "psutil>=5.8", "nvidia-ml-py>=12; platform_system != 'Darwin'"]
 dev = [
   "pytest>=7",
   "respx>=0.21",
@@ -47,6 +50,9 @@ dev = [
   "ruff>=0.6",
   "mypy>=1.8",
 ]
+
+[project.scripts]
+kaimei = "kaimei.train.cli:main"
 
 [project.urls]
 Homepage = "https://kaimei.ai"
