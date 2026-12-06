@@ -71,6 +71,28 @@ def test_checkpoint_auto_sends_the_structure_with_weights_summarised(fake, tmp_p
     assert spec["metadata"]["training_run"] == run.id and spec["metadata"]["checkpoint"] == "epoch-1"
 
 
+def test_checkpoint_of_a_conv_net_reads_it_where_it_computes(fake, tmp_path: Path) -> None:
+    """The example a checkpoint's structure is read with is made on the module's device and in its float type: a
+    CNN training on a GPU had every checkpoint refused ("weight is on cuda:0, ... other tensors on cpu"; found end to
+    end). Double precision stands in for the GPU here; the mode the loop left the model in is kept."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("numpy")
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(
+        torch.nn.Conv2d(1, 4, 3, padding=1), torch.nn.BatchNorm2d(4), torch.nn.ReLU(),
+        torch.nn.AdaptiveAvgPool2d(1), torch.nn.Flatten(), torch.nn.Linear(4, 3),
+    ).double()
+    model.train()
+    run = _live(fake, tmp_path)
+    run.log({"train/loss": 0.5})
+    made = run.checkpoint(model, label="epoch-0", structure={"input_shape": [1, 1, 8, 8]})
+    run.finish()
+    assert made is not None and made.structure is True
+    [checkpoint] = fake.runs[run.id]["checkpoints"]
+    assert checkpoint["model"] is not None
+    assert model.training and all(layer.training for layer in model.modules())
+
+
 def test_checkpoint_structure_sends_every_weight_through_the_structure_upload(fake, tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
     np = pytest.importorskip("numpy")
