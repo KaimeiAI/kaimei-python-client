@@ -81,6 +81,8 @@ class KaimeiCallback:
                 values.update(tree_stats(env.model, env.iteration))
             run._log_internal(values, step=int(env.iteration))
             run._advance_step(int(env.iteration) + 1, driver=DRIVER)
+            run._remember_model(env.model)
+            run._probe_hook("epoch-eval", env.model, int(env.iteration))
         except Exception:  # noqa: BLE001
             pass
         last = int(env.iteration) + 1 >= int(env.end_iteration)

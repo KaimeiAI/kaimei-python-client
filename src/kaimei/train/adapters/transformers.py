@@ -111,6 +111,8 @@ def callback_class() -> Any:
             if run is None:
                 return control
             run._advance_step(int(state.global_step), driver=DRIVER)
+            if run._probes:
+                run._probe_hook("step", kwargs.get("model"), int(state.global_step))
             if run.stop_requested:
                 control.should_training_stop = True
             return control
@@ -120,6 +122,7 @@ def callback_class() -> Any:
             if run is not None and state.epoch is not None:
                 epoch = float(state.epoch)
                 run.event("epoch", step=int(state.global_step), epoch=int(epoch) if epoch.is_integer() else epoch)
+                run._probe_hook("epoch", kwargs.get("model"), int(state.global_step))
                 if run.stop_requested:
                     control.should_training_stop = True
             return control
@@ -128,6 +131,8 @@ def callback_class() -> Any:
             run = self._ready(state)
             if run is not None and metrics:
                 run.event("eval", step=int(state.global_step), metrics=json_safe(map_logs(metrics)["series"]))
+            if run is not None:
+                run._probe_hook("eval", kwargs.get("model"), int(state.global_step))
             return control
 
         def on_save(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:

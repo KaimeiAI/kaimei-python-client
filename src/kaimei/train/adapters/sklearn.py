@@ -110,6 +110,8 @@ def record(run: Any, estimator: Any, seconds: float) -> None:
         run._advance_step(start + longest)
     if hasattr(estimator, "coefs_"):
         run.watch(estimator)
+    run._remember_model(estimator)
+    run._probe_hook("epoch-eval", estimator, run.step)
 
 
 def candidates(parent: Any, search: Any) -> List[Any]:
@@ -224,6 +226,8 @@ def _make_partial(original: Any) -> Any:
                 step = run.step
                 run._log_internal(values, step=step)
                 run._advance_step(step + 1, driver=DRIVER)
+                run._remember_model(self)
+                run._probe_hook("epoch-eval", self, step)
         except Exception:  # noqa: BLE001
             pass
         return result

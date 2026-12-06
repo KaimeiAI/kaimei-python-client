@@ -72,6 +72,16 @@ class FakeKaimei:
         self.findings: Dict[str, List[Dict[str, Any]]] = {}
         self.gzipped = 0
         self.no_training_routes = False
+        # Phase 6: probe sets, checkpoints and their hidden checkpoint models.
+        self.probe_sets: Dict[str, Dict[str, Any]] = {}
+        self.models_made: Dict[str, Dict[str, Any]] = {}
+        #: Structure checkpoints allowed per run (``training_checkpoints``); None is no limit.
+        self.checkpoint_quota: Optional[int] = None
+        #: Examples allowed in one probe set (``probe_examples``); None is no limit.
+        self.probe_quota: Optional[int] = None
+        #: Answers already given to an ``Idempotency-Key``.
+        self.idempotent: Dict[str, Tuple[int, Dict[str, str], Any]] = {}
+        self.no_understanding_routes = False
 
     # --- clients -------------------------------------------------------------------------------------------------
 
@@ -131,6 +141,21 @@ class FakeKaimei:
 
     def _route(self, method: str, path: str, query: Dict[str, List[str]], headers: Dict[str, str], content: bytes) -> Tuple[int, Dict[str, str], Any]:
         parts = [p for p in path.split("/") if p]
+        key = headers.get("idempotency-key")
+        if key and method == "POST" and key in self.idempotent:
+            return self.idempotent[key]
+        result = self._route_once(method, parts, query, headers, content)
+        if key and method == "POST" and result[0] < 300:
+            self.idempotent[key] = result
+        return result
+
+    def _route_once(self, method: str, parts: List[str], query: Dict[str, List[str]], headers: Dict[str, str], content: bytes) -> Tuple[int, Dict[str, str], Any]:
+        if self.no_understanding_routes and (parts[:2] in (["v1", "probe-sets"], ["v1", "models"]) or parts[3:4] in (["checkpoints"], ["probe-results"])):
+            return _error(404, "not_found", "Not found")
+        if parts[:2] == ["v1", "probe-sets"]:
+            return self._probe_sets(method, json.loads(content) if content else {})
+        if parts[:2] == ["v1", "models"]:
+            return self._models(method, parts[2:], query, content)
         if parts[:2] != ["v1", "runs"]:
             return _error(404, "not_found", "no such route")
         if len(parts) == 2:
@@ -172,6 +197,90 @@ class FakeKaimei:
             return self._file(run, headers, content)
         if tail == "export" and method == "GET":
             return 200, {"Content-Type": "application/zip"}, self._export(run)
+        if tail == "checkpoints" and method == "POST":
+            return self._checkpoint(run, json.loads(content))
+        if tail == "checkpoints" and method == "GET":
+            rows = list(run["checkpoints"])
+            return 200, {}, {"object": "list", "data": rows, "total": len(rows), "limit": 50, "offset": 0, "has_more": False, "next_cursor": None}
+        if tail == "probe-results" and method == "POST":
+            return self._probe_results(run, json.loads(content))
+        return _error(404, "not_found", "no such route")
+
+    # --- phase 6 ------------------------------------------------------------------------------------------------------
+
+    def _probe_sets(self, method: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
+        if method == "GET":
+            rows = list(self.probe_sets.values())
+            return 200, {}, {"object": "list", "data": rows, "total": len(rows), "limit": 50, "offset": 0, "has_more": False, "next_cursor": None}
+        if method != "POST":
+            return _error(405, "method_not_allowed", "no")
+        ids = body.get("example_ids")
+        if not isinstance(ids, list) or not ids or body.get("task") not in ("classification", "regression"):
+            return _error(400, "invalid_request", "example_ids and task", param="example_ids")
+        labels = body.get("labels")
+        if labels is not None and len(labels) != len(ids):
+            return _error(400, "invalid_request", "a label per example", param="labels")
+        if self.probe_quota is not None and len(ids) > self.probe_quota:
+            return 403, {}, {"error": {"type": "permission_error", "code": "quota_exceeded", "message": "Probe set too large.", "param": "probe_examples", "details": {"used": len(ids), "limit": self.probe_quota, "plan": "free"}}}
+        for existing in self.probe_sets.values():
+            if (existing["project"], existing["name"], existing["fingerprint"]) == (body.get("project"), body.get("name"), body.get("fingerprint")):
+                return 200, {}, existing
+        prb = f"prb_{len(self.probe_sets) + 1}"
+        self.probe_sets[prb] = {
+            "object": "probe_set", "id": prb, "name": body.get("name"), "size": len(ids), "task": body.get("task"),
+            "classes": body.get("classes"), "fingerprint": body.get("fingerprint"), "project": body.get("project"),
+            "example_ids": ids, "labels": labels, "created_at": "2026-12-05T00:00:00+00:00",
+        }
+        return 201, {}, self.probe_sets[prb]
+
+    def _checkpoint(self, run: Dict[str, Any], body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
+        if body.get("upload") not in ("auto", "structure", "results", "none") or not isinstance(body.get("step"), int):
+            return _error(400, "invalid_request", "upload and step", param="upload")
+        model = None
+        if body.get("create_model"):
+            made = [c for c in run["checkpoints"] if c.get("model")]
+            if self.checkpoint_quota is not None and len(made) >= self.checkpoint_quota:
+                return 403, {}, {"error": {"type": "permission_error", "code": "quota_exceeded", "message": "Checkpoint structures used up for this run.", "param": "training_checkpoints", "details": {"used": len(made), "limit": self.checkpoint_quota, "plan": "free"}}}
+            number = len(self.models_made) + 1
+            model = {"id": f"mdl_ckpt{number}", "slug": f"{run['id']}-ckpt-{number}"}
+            self.models_made[model["id"]] = {"id": model["id"], "slug": model["slug"], "status": "checkpoint", "run": run["id"], "structure": None, "tensors": {}}
+        checkpoint = {
+            "object": "checkpoint", "id": f"ckp_{sum(len(r.get('checkpoints', [])) for r in self.runs.values()) + 1}",
+            "step": body["step"], "epoch": body.get("epoch"), "label": body.get("label"), "metrics": body.get("metrics") or {},
+            "upload": body["upload"], "local_path": body.get("local_path"), "model": model, "created_at": "2026-12-05T00:00:00+00:00",
+        }
+        run["checkpoints"].append(checkpoint)
+        return 201, {}, checkpoint
+
+    def _probe_results(self, run: Dict[str, Any], body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
+        probe_set = self.probe_sets.get(str(body.get("probe_set")))
+        if probe_set is None:
+            return _error(404, "probe_set_not_found", "no such probe set")
+        predictions = body.get("predictions")
+        if not isinstance(predictions, list) or len(predictions) != probe_set["size"]:
+            return _error(400, "invalid_request", "a prediction per example", param="predictions")
+        losses = body.get("losses")
+        if losses is not None and len(losses) != probe_set["size"]:
+            return _error(400, "invalid_request", "a loss per example", param="losses")
+        run["probe_results"].append(body)
+        evaluations = sum(1 for r in run["probe_results"] if r.get("probe_set") == body.get("probe_set"))
+        return 200, {}, {"ok": True, "evaluations": evaluations}
+
+    def _models(self, method: str, parts: List[str], query: Dict[str, List[str]], content: bytes) -> Tuple[int, Dict[str, str], Any]:
+        if not parts:
+            return _error(404, "not_found", "no such route")
+        model = self.models_made.get(parts[0]) or next((m for m in self.models_made.values() if m["slug"] == parts[0]), None)
+        if model is None:
+            return _error(404, "model_not_found", f"No model {parts[0]}.")
+        rest = parts[1:]
+        if not rest and method == "GET":
+            return 200, {}, {"object": "model", "id": model["id"], "slug": model["slug"], "status": model["status"], "outputs": None}
+        if rest == ["structure"] and method == "PUT":
+            model["structure"] = json.loads(content)
+            return 200, {}, {"object": "structure", "model": model["id"], "family": model["structure"].get("family")}
+        if rest[:2] == ["structure", "tensors"] and len(rest) == 3 and method == "PUT":
+            model["tensors"][rest[2]] = {"bytes": len(content), "shape": query.get("shape", [""])[0], "dtype": query.get("dtype", [""])[0]}
+            return 200, {}, {"key": rest[2], "bytes": len(content)}
         return _error(404, "not_found", "no such route")
 
     def _create(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
@@ -217,6 +326,8 @@ class FakeKaimei:
             "duplicates": 0,
             "points": 0,
             "patches": [],
+            "checkpoints": [],
+            "probe_results": [],
         }
         return 201, {}, self._public(self.runs[run_id])
 

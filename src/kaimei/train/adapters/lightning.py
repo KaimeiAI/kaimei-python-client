@@ -154,6 +154,8 @@ def classes(module: str = "lightning.pytorch") -> Dict[str, Any]:
             if values and step % 10 == 0:
                 run._log_internal(values, step=step)
             run._advance_step(step, driver=DRIVER)
+            if run._probes:
+                run._probe_hook("step", pl_module, step)
             if run.stop_requested:
                 trainer.should_stop = True
 
@@ -161,6 +163,7 @@ def classes(module: str = "lightning.pytorch") -> Dict[str, Any]:
             run = self._run if self._run is not None else self._target(trainer)
             if run is not None and getattr(trainer, "global_rank", 0) == 0:
                 run.event("epoch", step=int(trainer.global_step), epoch=int(trainer.current_epoch))
+                run._probe_hook("epoch", pl_module, int(trainer.global_step))
                 if run.stop_requested:
                     trainer.should_stop = True
 
@@ -170,6 +173,7 @@ def classes(module: str = "lightning.pytorch") -> Dict[str, Any]:
                 return
             metrics = {k: v for k, v in (trainer.callback_metrics or {}).items() if str(k).startswith(("val", "valid"))}
             run.event("eval", step=int(trainer.global_step), metrics=json_safe(_floats(metrics)))
+            run._probe_hook("eval", pl_module, int(trainer.global_step))
 
         def on_fit_end(self, trainer: Any, pl_module: Any) -> None:
             run = self._run

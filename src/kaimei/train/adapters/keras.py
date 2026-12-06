@@ -90,6 +90,8 @@ def callback_class(module: str = "keras") -> Any:
                 run._log_internal(values, step=self._step)
             self._step += 1
             run._advance_step(self._step, driver=DRIVER)
+            if run._probes:
+                run._probe_hook("step", self.model, self._step)
             if run.stop_requested:
                 self.model.stop_training = True
 
@@ -115,6 +117,7 @@ def callback_class(module: str = "keras") -> Any:
             at = max(self._step - 1, 0)
             run._log_internal(values, step=at)
             run.event("epoch", step=at, epoch=epoch + 1)
+            run._probe_hook("epoch-eval", self.model, at)
             if run.stop_requested:
                 self.model.stop_training = True
 

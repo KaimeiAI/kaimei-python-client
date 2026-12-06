@@ -50,8 +50,13 @@ T_ITEMS = 4
 T_PATCH = 5
 T_FILE = 6
 T_FINISH = 7
+#: Checkpoints and probe sets (phase 6): each its own request, like the barriers below. 8 to 15 are left free.
+T_CHECKPOINT = 16
+T_PROBE_SET = 17
+T_PROBE_RESULTS = 18
+UNDERSTANDING = frozenset({T_CHECKPOINT, T_PROBE_SET, T_PROBE_RESULTS})
 #: Records that are their own request (PATCH, a file upload, finish) rather than part of a batch.
-BARRIERS = frozenset({T_PATCH, T_FILE, T_FINISH})
+BARRIERS = frozenset({T_PATCH, T_FILE, T_FINISH}) | UNDERSTANDING
 TYPE_NAMES = {
     T_SCALARS: "scalars",
     T_DISTS: "distributions",
@@ -60,6 +65,9 @@ TYPE_NAMES = {
     T_PATCH: "patch",
     T_FILE: "file",
     T_FINISH: "finish",
+    T_CHECKPOINT: "checkpoint",
+    T_PROBE_SET: "probe_set",
+    T_PROBE_RESULTS: "probe_results",
 }
 
 F_ZLIB = 1
@@ -455,14 +463,18 @@ __all__ = [
     "Position",
     "Record",
     "START",
+    "T_CHECKPOINT",
     "T_DISTS",
     "T_FILE",
     "T_FINISH",
     "T_ITEMS",
     "T_MATRIX",
     "T_PATCH",
+    "T_PROBE_RESULTS",
+    "T_PROBE_SET",
     "T_SCALARS",
     "TYPE_NAMES",
+    "UNDERSTANDING",
     "decode_dists",
     "decode_matrix",
     "decode_scalars",

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import hashlib
+import math
 import os
 import re
 import socket
@@ -65,13 +66,18 @@ from .capture import environment as _environment
 from .capture.hardware import INTERVAL as HARDWARE_INTERVAL
 from .capture.hardware import Sampler
 from .capture.module_tree import module_tree
+from .checkpoints import UPLOADS as CHECKPOINT_UPLOADS
+from .checkpoints import Checkpoint, metrics_at
 from .health import Health
 from .journal import (
     FILES_DIR,
+    T_CHECKPOINT,
     T_FILE,
     T_FINISH,
     T_ITEMS,
     T_PATCH,
+    T_PROBE_RESULTS,
+    T_PROBE_SET,
     T_SCALARS,
     JournalReader,
     JournalWriter,
@@ -84,6 +90,7 @@ from .journal import (
     write_manifest,
 )
 from .media import MAX_FILE_BYTES, RawFile
+from .probes import Probe, ProbeInputs
 from .uploader import LIVE_POINTS, Listener, Progress, Uploader
 
 if TYPE_CHECKING:
@@ -109,6 +116,16 @@ _FRAMEWORKS = (
     ("catboost", "catboost"),
     ("torch", "pytorch"),
     ("sklearn", "sklearn"),
+)
+
+#: Every health check's id (contract §6); the client runs five of them itself (``kaimei.train.health.MIRRORED``).
+DETECTOR_IDS = (
+    "non_finite", "divergence", "loss_spike", "overfitting", "generalization_gap", "not_learning", "plateau",
+    "oscillation", "lr_too_low", "exploding_gradients", "vanishing_gradients", "clipping_saturated",
+    "update_ratio_band", "frozen_parameters", "dead_units", "saturated_activations", "weight_norm_runaway",
+    "attention_collapse", "prediction_collapse", "overconfidence", "possible_leakage", "mislabeled_examples",
+    "forgetting", "loss_scale_collapse", "dataloader_bottleneck", "memory_pressure", "throughput_drop",
+    "edge_of_stability", "stalled_run", "best_stop",
 )
 
 _state = threading.RLock()
@@ -360,6 +377,11 @@ class Run(Listener):
         self._last_fsync = time.monotonic()
         self._dirty = False
         self._models: List[Any] = []
+        self._probes: List[Probe] = []
+        self._last_values: Dict[str, Tuple[int, float]] = {}
+        self._checkpoints = 0
+        self._last_model: Any = None
+        self._stop_checkpoint: Optional[str] = None
         self.config = Config(self, cfg if not self._resumed else manifest["create"].get("config") or {})
         self.summary = Summary(self)
         if self._resumed:
@@ -517,6 +539,9 @@ class Run(Listener):
     def stop_requested(self) -> bool:
         """True once someone pressed Stop in the dashboard, or a finding in ``policy(stop_on=...)`` arrived.
         Adapters stop their framework's loop cleanly; a plain loop checks it and breaks."""
+        if self._stop_checkpoint is not None and not threading.current_thread().name.startswith("kaimei-"):
+            # policy(checkpoint_on_stop=True): taken here, between steps on the training thread.
+            self._checkpoint_on_stop()
         return self._stop_requested
 
     @property
@@ -562,6 +587,7 @@ class Run(Listener):
             return
         moment = now_ms() if when is None else int(when)
         entries: List[tuple] = []
+        urgent = new_epoch = False
         for key, value in flatten(data):
             key = str(key)
             if not key:
@@ -571,6 +597,8 @@ class Run(Listener):
                 warn_once(f"skip:{key}:{got}", "Kaimei: %s is a %s, which log can't record; skipped.", key, got)
                 continue
             entries.append((key, kind, got))
+            if kind == "num" and (got != got or got in (math.inf, -math.inf)):
+                urgent = True  # the client's health checks see it within milliseconds, not at the next flush
         with self._lock:
             at = self._step if step is None else int(step)
             if len(self._items) > MAX_PENDING:
@@ -592,14 +620,17 @@ class Run(Listener):
                     self._items.append(("s", "axis/epoch", at, moment, got))
                 if kind == "num" and got != self._epoch:
                     self._epoch = got
+                    new_epoch = True
                     shown = int(got) if float(got).is_integer() else got
                     self._items.append(("e", {"kind": "epoch", "step": at, "time": moment, "payload": {"epoch": shown}}))
             if step is not None and (user or move):
                 self._step = max(self._step, at)
             elif step is None and commit and user and self._driver is None:
                 self._step = at + 1
-        if len(self._items) > 50_000:
+        if urgent or len(self._items) > 50_000:
             _JOURNAL.wake()
+        if self._probes and user:
+            self._probe_hook("epoch" if new_epoch else "step", None, at)
 
     def _log_internal(
         self,
@@ -726,18 +757,140 @@ class Run(Listener):
             if tree is not None:
                 self._patch({"module_tree": tree})
             self._models.append((model, optimizer))
+            self._last_model = model
         except Exception:  # noqa: BLE001
             logger.debug("Kaimei: watch failed.", exc_info=True)
 
-    def checkpoint(self, model: Any = None, label: Optional[str] = None, upload: str = "none", **metrics: Any) -> None:
-        """Mark a checkpoint on the timeline with its metrics. Uploading checkpoint structures comes in a later
-        release; until then only the event is recorded."""
-        if upload not in (None, "none"):
-            warn_once(
-                "checkpoint-upload",
-                "Kaimei: checkpoint uploads arrive in a later release; recording the checkpoint event only.",
+    def checkpoint(
+        self,
+        model: Any = None,
+        label: Optional[str] = None,
+        upload: str = "auto",
+        step: Optional[int] = None,
+        *,
+        metrics: Optional[Mapping[str, Any]] = None,
+        path: Any = None,
+        epoch: Any = None,
+        structure: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[Checkpoint]:
+        """The model at a step: always the step's metrics (the last value of each series, plus ``metrics``) and a
+        ``checkpoint`` event. ``upload`` says what else is sent:
+
+        - ``"auto"`` (default): the model's Kaimei structure with weights summarised as shapes and statistics (no
+          weight value leaves the machine), plus the probe sets' predictions computed here;
+        - ``"structure"``: the structure with its weights, so Kaimei can run that checkpoint;
+        - ``"results"``: only the probe sets' predictions;
+        - ``"none"``: the metrics and ``path``, the local path of your own checkpoint file.
+
+        The structure is read now, on this thread (``structure={...}`` passes options such as ``input_shape`` or
+        ``sample`` to :func:`kaimei.extract_structure`); the upload happens in the background. Never raises: a model
+        whose structure can't be read, or a plan out of checkpoints, is said once and the checkpoint keeps its
+        metrics."""
+        if upload not in CHECKPOINT_UPLOADS:
+            raise ValueError(f"upload is one of {', '.join(CHECKPOINT_UPLOADS)}, not {upload!r}.")
+        try:
+            if model is not None:
+                self._last_model = model
+            from .checkpoints import take
+
+            return take(
+                self,
+                model,
+                label=label,
+                upload=upload,
+                step=step,
+                metrics=metrics,
+                path=path,
+                epoch=epoch if epoch is not None else self._epoch,
+                structure=structure,
             )
-        self.event("checkpoint", label=label, metrics=metrics)
+        except Exception:  # noqa: BLE001
+            warn_once("checkpoint-failed", "Kaimei: a checkpoint failed and was skipped.", exc_info=True)
+            return None
+
+    def _next_checkpoint(self) -> int:
+        with self._lock:
+            self._checkpoints += 1
+            return self._checkpoints
+
+    def _remember_model(self, model: Any) -> None:
+        """For adapters: the model a stop checkpoint or a probe evaluation uses when none is given."""
+        self._last_model = model
+
+    def probe(
+        self,
+        examples: Any,
+        labels: Any = None,
+        ids: Optional[Sequence[Any]] = None,
+        every: Union[str, int] = "epoch",
+        send_inputs: bool = False,
+        *,
+        name: Optional[str] = None,
+        task: Optional[str] = None,
+        classes: Optional[Sequence[Any]] = None,
+        model: Any = None,
+        batch_size: int = 256,
+    ) -> Probe:
+        """Track these examples across training: their predictions are computed here at every evaluation
+        (``every``: ``"epoch"``, ``"eval"``, ``"checkpoint"``, or a number of steps) and sent to Kaimei, for data
+        maps and per-example learning curves. Kaimei gets the example ids (``ids``, else their positions), the
+        labels and a fingerprint; the inputs stay here unless ``send_inputs=True``.
+
+        ``examples`` is what the model takes (an array, tensor, DataFrame, or a dict of tensors for a model called
+        with keywords). Framework adapters evaluate at their epochs and evaluations; a plain loop evaluates when
+        ``log(..., epoch=)`` moves to a new epoch (with ``model=`` or a watched model), or with
+        :meth:`evaluate_probes`. ``task`` (``classification`` or ``regression``) and ``classes`` are read from the
+        labels and outputs when not given."""
+        probe = Probe(
+            self,
+            examples,
+            labels,
+            ids,
+            every=every,
+            send_inputs=send_inputs,
+            name=name,
+            task=task,
+            classes=classes,
+            model=model,
+            batch_size=batch_size,
+        )
+        with self._lock:
+            self._probes.append(probe)
+        if model is not None:
+            self._last_model = model
+        if probe.task == "regression" or (probe.task == "classification" and probe.classes):
+            probe.register()
+        if send_inputs:
+            self._append(("m", f"probes/{probe.name}/inputs", self._step, now_ms(), ProbeInputs(examples)))
+        return probe
+
+    def evaluate_probes(self, model: Any = None, step: Optional[int] = None) -> int:
+        """Evaluate every probe set with ``model`` (default: the probe's own, or the last watched or checkpointed
+        model) at ``step`` (default: the current step), for loops no adapter drives. Returns how many were
+        evaluated; never raises."""
+        done = 0
+        for probe in list(self._probes):
+            try:
+                if probe.evaluate(model if model is not None else probe.model or self._last_model, step=step):
+                    done += 1
+            except Exception:  # noqa: BLE001
+                logger.debug("Kaimei: evaluating a probe set failed.", exc_info=True)
+        return done
+
+    def _probe_hook(self, when: str, model: Any = None, step: Optional[int] = None) -> None:
+        """For adapters (and ``log``): evaluate the probe sets due ``when`` (``step``, ``epoch``, ``eval``,
+        ``epoch-eval``). Never raises."""
+        if not self._probes or self._closed:
+            return
+        at = self._step if step is None else int(step)
+        for probe in list(self._probes):
+            try:
+                if probe.due(when, at):
+                    chosen = model if model is not None else probe.model or self._last_model
+                    if chosen is not None:
+                        probe.evaluate(chosen, step=at)
+            except Exception:  # noqa: BLE001
+                logger.debug("Kaimei: a probe hook failed.", exc_info=True)
 
     def on_finding(self, callback: Callable[[Any], None]) -> Callable[[Any], None]:
         """Call ``callback(finding)`` for each new or changed finding, from Kaimei's health checks or the client's
@@ -747,9 +900,19 @@ class Run(Listener):
 
     def policy(self, stop_on: Union[None, str, Sequence[str]] = None, checkpoint_on_stop: bool = False) -> None:
         """Stop the run when a finding from one of these detectors arrives (``["non_finite", "divergence"]``):
-        ``stop_requested`` turns true and adapters stop their loops. Works offline for the detectors the client
-        runs. ``checkpoint_on_stop`` is kept for checkpoints (a later release)."""
+        ``stop_requested`` turns true and adapters stop their loops. Works offline for the detectors the client runs
+        (``non_finite``, ``divergence``, ``loss_spike``, ``exploding_gradients``, ``loss_scale_collapse``); the
+        others arrive from Kaimei. ``checkpoint_on_stop=True`` also takes a checkpoint (``upload="auto"``) of the
+        watched or last checkpointed model when the run is asked to stop, from the dashboard or by a finding."""
         names = [stop_on] if isinstance(stop_on, str) else list(stop_on or [])
+        unknown = sorted(set(names) - set(DETECTOR_IDS) - {"custom", "*"})
+        if unknown:
+            warn_once(
+                f"policy:{','.join(unknown)}",
+                "Kaimei: no health check is called %s; policy(stop_on=...) takes %s.",
+                ", ".join(unknown),
+                ", ".join(DETECTOR_IDS),
+            )
         self._policy = {"stop_on": set(names), "checkpoint_on_stop": bool(checkpoint_on_stop)}
 
     def scipy_callback(self, fun: Optional[Callable[..., Any]] = None, every: int = 1) -> Any:
@@ -771,6 +934,7 @@ class Run(Listener):
                 self._stop_requested = True
             if not was:
                 self._say(f"run {self.id} was asked to stop.")
+                self._want_stop_checkpoint("stop")
         if findings:
             self._dispatch_findings(findings)
 
@@ -789,7 +953,8 @@ class Run(Listener):
                 except Exception:  # noqa: BLE001
                     logger.warning("Kaimei: an on_finding callback raised.", exc_info=True)
             policy = self._policy
-            if policy and raw.get("detector") in policy["stop_on"] and raw.get("state") in (None, "open"):
+            wanted = policy["stop_on"] if policy else set()
+            if policy and (raw.get("detector") in wanted or "*" in wanted) and raw.get("state") in (None, "open"):
                 self._auto_stop(raw)
 
     def _auto_stop(self, finding: Mapping[str, Any]) -> None:
@@ -800,6 +965,26 @@ class Run(Listener):
         payload = {"detector": finding.get("detector"), "finding": finding.get("id"), "title": finding.get("title")}
         self._append(("e", {"kind": "auto_stop", "step": self._step, "time": now_ms(), "payload": json_safe(payload)}))
         self._say(f"stopping run {self.id}: {finding.get('title')} ({finding.get('detector')}).")
+        self._want_stop_checkpoint(f"stop-{finding.get('detector')}")
+
+    def _want_stop_checkpoint(self, label: str) -> None:
+        policy = self._policy
+        if policy and policy.get("checkpoint_on_stop") and self._stop_checkpoint is None:
+            self._stop_checkpoint = label
+
+    def _checkpoint_on_stop(self) -> None:
+        with self._lock:
+            label, self._stop_checkpoint = self._stop_checkpoint, None
+        if label is None or self._closed:
+            return
+        if self._last_model is None:
+            warn_once(
+                "stop-checkpoint-no-model",
+                "Kaimei: policy(checkpoint_on_stop=True) has no model to checkpoint; call run.watch(model) or "
+                "run.checkpoint(model) once.",
+            )
+            return
+        self.checkpoint(self._last_model, label=label, upload="auto")
 
     # --- the journal thread ---------------------------------------------------------------------------------------
 
@@ -850,6 +1035,8 @@ class Run(Listener):
         summary: Dict[str, Any] = {}
         patch: Dict[str, Any] = {}
         finish: Optional[Dict[str, Any]] = None
+        actions: List[bytes] = []
+        last = self._last_values
         for item in items:
             tag = item[0]
             if tag == "s":
@@ -859,6 +1046,11 @@ class Run(Listener):
                 entry[0].append(int(item[2]))
                 entry[1].append(int(item[3]))
                 entry[2].append(float(item[4]))
+                seen = last.get(item[1])
+                if seen is None or int(item[2]) >= seen[0]:
+                    last[item[1]] = (int(item[2]), float(item[4]))
+            elif tag in ("k", "P", "R"):
+                self._pack_understanding(item, actions, lists["events"])
             elif tag == "a":
                 try:
                     quantiles, hist = distribution(item[4])
@@ -903,9 +1095,36 @@ class Run(Listener):
             record = self._file_record(item)
             if record is not None:
                 records.append(record)
+        records.extend(actions)
         if finish is not None:
             records.append(json_record(T_FINISH, json_safe(finish)))
         return records
+
+    def _pack_understanding(self, item: tuple, actions: List[bytes], events: List[Any]) -> None:
+        """A checkpoint (``k``), probe set (``P``) or probe results (``R``) item, as its journal record."""
+        tag = item[0]
+        try:
+            if tag == "k":
+                header = dict(item[1])
+                header["metrics"] = metrics_at(self._last_values, int(header["step"]), header.get("metrics") or {})
+                actions.append(json_record(T_CHECKPOINT, json_safe(header)))
+                payload = {"ref": header["ref"], "label": header.get("label"), "upload": header.get("upload")}
+                if header.get("local_path"):
+                    payload["path"] = header["local_path"]
+                events.append({"kind": "checkpoint", "step": header["step"], "time": header["time"], "payload": payload})
+            elif tag == "P":
+                probe = item[1]
+                actions.append(json_record(T_PROBE_SET, json_safe({"ref": probe.ref, **probe.body()})))
+            else:
+                probe, info, raw = item[1], item[2], item[3]
+                predictions, losses = probe.results(raw)
+                if not probe.registered:
+                    probe.registered = True
+                    actions.append(json_record(T_PROBE_SET, json_safe({"ref": probe.ref, **probe.body()})))
+                body = {"probe": probe.ref, **info, "predictions": predictions, "losses": losses}
+                actions.append(json_record(T_PROBE_RESULTS, json_safe(body)))
+        except Exception as exc:  # noqa: BLE001 - one bad evaluation never costs the rest of the flush
+            warn_once(f"understanding:{tag}:{type(exc).__name__}", "Kaimei: couldn't record a %s: %s", {"k": "checkpoint", "P": "probe set", "R": "probe evaluation"}[tag], exc)
 
     def _file_record(self, item: tuple) -> Optional[bytes]:
         _tag, key, step, moment, media = item
@@ -980,6 +1199,8 @@ class Run(Listener):
                 status = "finished"
             if summary:
                 self.summary.update(summary)
+            if self._stop_checkpoint is not None:
+                self._checkpoint_on_stop()
             exit_body = _exit or {"code": int(exit_code or 0), "exception": None, "message": None, "traceback": None}
             body = {
                 "status": status,

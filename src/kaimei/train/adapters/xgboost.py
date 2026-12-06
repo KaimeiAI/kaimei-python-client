@@ -71,6 +71,7 @@ def callback_class() -> Any:
             run = self._run
             if run is not None:
                 run._advance_step(run.step, driver=DRIVER)
+                run._remember_model(model)
                 run._patch({"environment": {"framework": "xgboost"}})
                 try:
                     config = json.loads(model.save_config())
@@ -106,6 +107,7 @@ def callback_class() -> Any:
                     values.update(tree_stats(model, epoch))
                 run._log_internal(values, step=epoch)
                 run._advance_step(epoch + 1, driver=DRIVER)
+                run._probe_hook("epoch-eval", model, epoch)
             except Exception:  # noqa: BLE001
                 pass
             return bool(run.stop_requested)

@@ -36,6 +36,7 @@ from .journal import (
     T_MATRIX,
     T_PATCH,
     T_SCALARS,
+    UNDERSTANDING,
     JournalReader,
     Position,
     Record,
@@ -241,6 +242,8 @@ class Uploader:
             "finished": bool(raw.get("finished")),
             "name": raw.get("name"),
             "points": int(raw.get("points") or 0),
+            # Kaimei's ids for this journal's probe sets and checkpoints (see kaimei.train.checkpoints).
+            "understanding": raw.get("understanding") if isinstance(raw.get("understanding"), dict) else {},
         }
 
     def _save(self) -> None:
@@ -713,6 +716,10 @@ class Uploader:
                 status = 200
         elif record.type == T_FILE:
             status, data, headers = self._send_file(record)
+        elif record.type in UNDERSTANDING:
+            from .checkpoints import send
+
+            status, data, headers = send(self, record, pending)
         elif record.type == T_FINISH:
             body = dict(record.header)
             if pending.get("no_model"):
