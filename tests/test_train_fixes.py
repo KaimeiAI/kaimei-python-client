@@ -207,6 +207,9 @@ def test_the_default_update_ratio_copies_no_weights(tmp_path: Path, monkeypatch:
 
 def test_other_optimizers_leave_update_ratios_out_unless_asked(tmp_path: Path, monkeypatch: Any, caplog) -> None:
     torch = pytest.importorskip("torch")
+    from kaimei.train._util import WARNED
+
+    WARNED.forget("estimate:RMSprop")  # said once per process (Stable-Baselines3's A2C trains with RMSprop)
     caplog.set_level(logging.WARNING, logger="kaimei")
     held = _held_copies(monkeypatch)
     model = torch.nn.Linear(8, 4)
@@ -219,3 +222,55 @@ def test_other_optimizers_leave_update_ratios_out_unless_asked(tmp_path: Path, m
     ratios = _ratios(tmp_path)
     assert ratios and all(v != v for values in ratios.values() for v in values.values())  # NaN: left out
     assert any('update="exact"' in r.getMessage() for r in caplog.records)
+
+
+# --- 9. a loop with no torch.optim step -----------------------------------------------------------------------------
+
+
+def test_a_loop_without_an_optimizer_step_keeps_few_losses_and_its_own_steps(tmp_path: Path, monkeypatch: Any) -> None:
+    """Weights updated by hand: every backward kept its loss tensor (only an optimizer step cleared them), and the
+    first backward made the optimizer the step's driver, so every run.log landed on step 0."""
+    torch = pytest.importorskip("torch")
+    from kaimei.train.adapters import pytorch as P
+    from kaimei.train.export import read_journals
+    from kaimei.train.journal import find_journals
+
+    monkeypatch.setattr(P, "MAX_LOSSES", 16, raising=False)
+    torch.manual_seed(0)
+    model = torch.nn.Linear(8, 1)
+    run = kaimei.init(dir=tmp_path, sync="offline", **OPTIONS)
+    kaimei.autolog(["pytorch"])
+    x, y = torch.randn(64, 8), torch.randn(64, 1)
+    kept = []
+    for _ in range(200):
+        loss = torch.nn.functional.mse_loss(model(x), y)
+        model.zero_grad()
+        loss.backward()
+        with torch.no_grad():
+            for p in model.parameters():
+                p -= 0.01 * p.grad
+        run.log({"train/loss": loss})
+        kept.append(len(P._losses()))
+    assert max(kept) == 16 and run._driver is None and run.step == 200
+    run.finish()
+    data = read_journals(find_journals(run.dir))
+    assert sorted(r["step"] for r in data["series"] if r["key"] == "train/loss") == list(range(200))
+    P._losses().clear()
+
+
+def test_the_first_optimizer_step_makes_the_optimizer_the_driver(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from kaimei.train.adapters import pytorch as P
+
+    model = torch.nn.Linear(4, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    run = kaimei.init(dir=tmp_path, sync="offline", detail="metrics", **OPTIONS)
+    kaimei.autolog(["pytorch"])
+    x = torch.randn(8, 4)
+    for _ in range(3):
+        optimizer.zero_grad()
+        model(x).pow(2).mean().backward()
+        optimizer.step()
+        run.log({"train/acc": 0.5})
+    assert run._driver == "pytorch" and run.step == 3 and not P._losses()
+    run.finish()

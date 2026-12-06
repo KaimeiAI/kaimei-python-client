@@ -5,10 +5,12 @@
   (``opt/lr/group<i>`` with several groups) when it changes and every 50 steps, ``opt/momentum``, and
   ``perf/steps_per_sec`` every 10 steps. What describes the update that made step ``k`` is logged at ``k``, as the
   Hugging Face trainer does, so it lines up with what the loop logs after ``optimizer.step()``.
-- ``Tensor.backward`` is wrapped: a backward call on a one-value tensor keeps a detached reference to it, and at the
-  step the mean of those losses is logged as ``train/loss`` (``train/loss/opt<k>`` for a second optimizer). Nothing
-  is read on the training thread; the journal thread reads the values. When your code logs ``train/loss`` itself, this
-  stands down. From the first backward on, the optimizer moves the step, not ``run.log``.
+- ``Tensor.backward`` is wrapped: a backward call on a one-value tensor keeps a detached reference to it (at most
+  ``MAX_LOSSES`` between two optimizer steps), and at the step the mean of those losses is logged as ``train/loss``
+  (``train/loss/opt<k>`` for a second optimizer). Nothing is read on the training thread; the journal thread reads the
+  values. When your code logs ``train/loss`` itself, this stands down. From the first optimizer step on, the optimizer
+  moves the step, not ``run.log`` (a loop that updates its weights itself, with no ``torch.optim`` step, keeps
+  ``run.log``'s steps).
 - ``torch.nn.utils.clip_grad_norm_`` logs ``opt/grad_norm`` and ``opt/clipped``; ``GradScaler`` logs
   ``opt/loss_scale`` and ``opt/skipped``. With a GradScaler, ``train/loss`` is the loss before scaling, and a
   non-finite norm of gradients it has just unscaled (its overflow, a skipped step) is left out of ``opt/grad_norm``.
@@ -36,6 +38,8 @@ _state: Dict[str, Any] = {"optimizers": weakref.WeakKeyDictionary(), "lr": {}, "
 DRIVER = "pytorch"
 LR_EVERY = 50
 PERF_EVERY = 10
+#: Losses kept between two optimizer steps (gradient accumulation's micro-batches); later ones aren't averaged in.
+MAX_LOSSES = 1024
 
 
 def _run() -> Any:
@@ -124,11 +128,27 @@ def _pre_step(optimizer: Any, args: Any, kwargs: Any) -> None:
     try:
         run = _run()
         if run is not None:
+            if run._driver is None:
+                _drive(run)
             from ..capture.internals_torch import autolog_pre_step
 
             autolog_pre_step(run, optimizer)
     except Exception:  # noqa: BLE001 - a hook must never break the optimizer step
         pass
+
+
+def _drive(run: Any) -> None:
+    """The run's first optimizer step: from here on each update moves the run's step, not ``run.log``."""
+    mark = getattr(_local, "mark", None)
+    _local.mark = None
+    with run._lock:
+        if run._driver is not None:
+            return
+        if mark is not None and mark[0]() is run and run._step > mark[1]:
+            # The loop logged after this update's backward, which moved the step on: the update makes the step
+            # that log left (the post-step hook moves it on by one).
+            run._step -= 1
+        run._driver = DRIVER
 
 
 #: The attribute ``GradScaler.scale`` leaves on the tensor it returns: the loss as the loop computed it, before scaling.
@@ -141,12 +161,16 @@ def _wrap_backward(original: Any) -> Any:
             if gradient is None and self.dim() == 0 and self.is_floating_point():
                 run = _run()
                 if run is not None:
-                    # With mixed precision the loop calls scaler.scale(loss).backward(): the loss is the one before
-                    # scaling, not the scaled one (thousands of times larger, and changing with the scale).
-                    unscaled = getattr(self, UNSCALED, None)
-                    _losses().append(unscaled if unscaled is not None else self.detach())
+                    # The run's step is the optimizer's from its first step on (_post_step), not from here: a loop
+                    # with no torch.optim step never clears this list, and its run.log calls keep moving the step.
                     if run._driver is None:
-                        run._driver = DRIVER
+                        _local.mark = (weakref.ref(run), run.step)
+                    losses = _losses()
+                    if len(losses) < MAX_LOSSES:
+                        # With mixed precision the loop calls scaler.scale(loss).backward(): the loss is the one
+                        # before scaling, not the scaled one (thousands of times larger, and changing with the scale).
+                        unscaled = getattr(self, UNSCALED, None)
+                        losses.append(unscaled if unscaled is not None else self.detach())
         except Exception:  # noqa: BLE001
             pass
         return original(self, gradient, retain_graph, create_graph, inputs)
