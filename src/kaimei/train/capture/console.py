@@ -68,6 +68,8 @@ class Tee:
             self._sink(self._name, scrub_text(rest[:MAX_LINE]))
 
     def __getattr__(self, name: str) -> Any:
+        if name == "_stream":  # not set (a copy made without __init__): no endless recursion through here
+            raise AttributeError(name)
         return getattr(self._stream, name)
 
     # Explicit, because some libraries look these up on the class.
@@ -85,6 +87,11 @@ class Tee:
 _lock = threading.Lock()
 _installed: Optional[tuple] = None
 _users = 0
+#: Every Tee ever put in place, kept for the life of the process. CPython's print() holds only a borrowed reference to
+#: sys.stdout while it calls write and flush, so a thread printing while a run finishes (and the streams are put
+#: back) would go on using a freed Tee: an AttributeError at best, an access violation at worst (found end to end:
+#: an on_finding callback that printed, on Windows). A retired Tee just writes through to the stream it wraps.
+_retired: list = []
 
 
 def install(sink: Sink) -> None:
@@ -96,6 +103,7 @@ def install(sink: Sink) -> None:
             return
         out = Tee(sys.stdout, "stdout", sink) if sys.stdout is not None else None
         err = Tee(sys.stderr, "stderr", sink) if sys.stderr is not None else None
+        _retired.extend(tee for tee in (out, err) if tee is not None)
         if out is not None:
             sys.stdout = out  # type: ignore[assignment]
         if err is not None:

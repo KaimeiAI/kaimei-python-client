@@ -502,6 +502,35 @@ def test_console_lines_are_captured_scrubbed_and_restored(tmp_path: Path, capsys
     assert "step 1 loss 0.5" in capsys.readouterr().out  # the terminal still shows it
 
 
+def test_a_tee_outlives_its_run_for_threads_still_printing(tmp_path: Path, capsys) -> None:
+    """print() holds only a borrowed reference to sys.stdout while it writes, so a thread printing (an on_finding
+    callback) while the run finishes used a freed Tee: AttributeError, then an access violation on Windows (found end
+    to end). The Tee is kept alive, and once retired it only writes through."""
+    import gc
+    import sys as system
+    import weakref
+
+    from kaimei.train.capture.console import Tee
+
+    run = kaimei.init(dir=tmp_path, sync="offline", hardware=False, environment=False, quiet=True)
+    tee = system.stdout
+    assert isinstance(tee, Tee)
+    alive = weakref.ref(tee)
+    del tee
+    run.finish()
+    gc.collect()
+    retired = alive()
+    assert retired is not None and retired.active is False
+    retired.write("after the run\n")
+    retired.flush()
+    assert "after the run" in capsys.readouterr().out
+    assert not [c for c in _items(run, "console") if c["text"] == "after the run"]
+    # A Tee that never had its stream (a copy made without __init__) fails plainly, not by endless recursion.
+    blank = Tee.__new__(Tee)
+    with pytest.raises(AttributeError):
+        blank.flush()
+
+
 def test_the_environment_is_captured_without_environment_variables(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("SECRET_THING", "do-not-send")
     monkeypatch.setattr(sys, "argv", ["train.py", "--password", "pw"])
