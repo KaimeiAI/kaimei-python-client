@@ -9,15 +9,16 @@
 
 ``kaimei.autolog()`` adds it to every ``xgboost.train`` (the scikit-learn API trains through it too). Each round
 logs every evaluation set's metrics (``train/logloss``, ``valid/logloss``; with several other sets their own names)
-and the new round's trees: ``tree/gain`` (total split gain), ``tree/depth``, ``tree/leaves`` and ``tree/round_time``.
-A stop asked for in the dashboard ends training after the round.
+and the new round's trees: ``tree/gain`` (total split gain), ``tree/depth``, ``tree/leaves`` and ``tree/round_time``,
+and at ``detail="standard"`` and up the gain by feature (``layers/tree_gain``, see ``capture.trees``). A stop asked
+for in the dashboard ends training after the round.
 """
 
 from __future__ import annotations
 
 import json
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from .._util import json_safe
 from . import Patches, as_list, end_run, ensure_run, eval_prefixes, with_argument
@@ -27,8 +28,9 @@ _built: Dict[str, Any] = {}
 DRIVER = "xgboost"
 
 
-def tree_stats(model: Any, iteration: int) -> Dict[str, float]:
-    """The trees one round added: summed split gain, deepest leaf and number of leaves."""
+def tree_stats(model: Any, iteration: int, by_feature: Optional[Dict[str, float]] = None) -> Dict[str, float]:
+    """The trees one round added: summed split gain, deepest leaf and number of leaves (and, into ``by_feature``,
+    the gain of each split feature)."""
     try:
         layer = model[iteration : iteration + 1]
         dumps = layer.get_dump(dump_format="json", with_stats=True)
@@ -45,6 +47,9 @@ def tree_stats(model: Any, iteration: int) -> Dict[str, float]:
                 depth = max(depth, level)
             else:
                 gain += float(node.get("gain", 0.0))
+                if by_feature is not None:
+                    feature = str(node.get("split"))
+                    by_feature[feature] = by_feature.get(feature, 0.0) + float(node.get("gain", 0.0))
                 stack.extend((child, level + 1) for child in node.get("children", []))
     return {"tree/gain": gain, "tree/depth": float(depth), "tree/leaves": float(leaves)}
 
@@ -103,9 +108,16 @@ def callback_class() -> Any:
                 now = time.perf_counter()
                 values["tree/round_time"] = now - self._last
                 self._last = now
+                gains: Dict[str, float] = {}
                 if self._tree_stats:
-                    values.update(tree_stats(model, epoch))
+                    values.update(tree_stats(model, epoch, gains))
                 run._log_internal(values, step=epoch)
+                if gains:
+                    from ..capture.trees import tree_gain
+
+                    tracker = tree_gain(run, model)
+                    if tracker is not None:
+                        tracker.add(gains, epoch)
                 run._advance_step(epoch + 1, driver=DRIVER)
                 run._probe_hook("epoch-eval", model, epoch)
             except Exception:  # noqa: BLE001

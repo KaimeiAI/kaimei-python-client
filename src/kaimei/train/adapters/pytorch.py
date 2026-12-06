@@ -11,6 +11,8 @@
   stands down. From the first backward on, the optimizer moves the step, not ``run.log``.
 - ``torch.nn.utils.clip_grad_norm_`` logs ``opt/grad_norm`` and ``opt/clipped``; ``GradScaler`` logs
   ``opt/loss_scale`` and ``opt/skipped``.
+- A global optimizer pre-step hook starts per-layer capture (``detail="standard"`` and up) for an optimizer no
+  watched model covers, with the module that owns its parameters (see ``capture.internals_torch``).
 
 A plain loop stops on request by checking ``run.stop_requested``. Inside Lightning, the Hugging Face trainer or
 Keras, those adapters drive the step and this one stays quiet.
@@ -115,6 +117,19 @@ def _post_step(optimizer: Any, args: Any, kwargs: Any) -> None:
         pass
 
 
+def _pre_step(optimizer: Any, args: Any, kwargs: Any) -> None:
+    """Per-layer internals for a plain loop: the first step of an optimizer no watched model covers starts capture
+    (``detail="standard"`` and up), with the model that owns its parameters."""
+    try:
+        run = _run()
+        if run is not None:
+            from ..capture.internals_torch import autolog_pre_step
+
+            autolog_pre_step(run, optimizer)
+    except Exception:  # noqa: BLE001 - a hook must never break the optimizer step
+        pass
+
+
 def _wrap_backward(original: Any) -> Any:
     def backward(self: Any, gradient: Any = None, retain_graph: Any = None, create_graph: bool = False, inputs: Any = None) -> Any:
         try:
@@ -137,6 +152,7 @@ def _wrap_clip(original: Any) -> Any:
         try:
             run = _run()
             if run is not None and hasattr(total, "detach"):
+                run._clip_seen = True  # the capture engine then leaves opt/grad_norm to this
                 norm = total.detach().clone()
                 # Clipping comes before optimizer.step(): this is the update that will make the next step.
                 run._log_internal(
@@ -185,9 +201,13 @@ def _wrap_scaler_step(original: Any) -> Any:
 
 def enable(module: str) -> None:
     import torch
-    from torch.optim.optimizer import register_optimizer_step_post_hook
+    from torch.optim.optimizer import (
+        register_optimizer_step_post_hook,
+        register_optimizer_step_pre_hook,
+    )
 
     if not _handles:
+        _handles.append(register_optimizer_step_pre_hook(_pre_step))
         _handles.append(register_optimizer_step_post_hook(_post_step))
     _patches.wrap(torch.Tensor, "backward", _wrap_backward)
     _patches.wrap(torch.nn.utils, "clip_grad_norm_", _wrap_clip)

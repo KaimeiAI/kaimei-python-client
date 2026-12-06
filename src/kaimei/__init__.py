@@ -53,6 +53,11 @@ def __getattr__(name: str) -> Any:
         from . import train
 
         return getattr(train, name)
+    if name in ("keras", "jax"):
+        # kaimei.keras.instrument(model) and kaimei.jax.monitor(): the frameworks load only when these are called.
+        import importlib
+
+        return importlib.import_module(f"{__name__}.{name}")
     if name == "run":
         from .train import current_run
 

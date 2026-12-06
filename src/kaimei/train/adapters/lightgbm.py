@@ -9,14 +9,15 @@
 
 ``kaimei.autolog()`` adds it to every ``lightgbm.train`` (the scikit-learn API trains through it too). Each
 iteration logs every evaluation set's metrics (``train/binary_logloss``, ``valid/binary_logloss``) and the new
-trees' ``tree/gain``, ``tree/depth``, ``tree/leaves`` and ``tree/round_time``. A stop asked for in the dashboard
-ends training the way early stopping does.
+trees' ``tree/gain``, ``tree/depth``, ``tree/leaves`` and ``tree/round_time``, and at ``detail="standard"`` and up the
+gain by feature (``layers/tree_gain``, see ``capture.trees``). A stop asked for in the dashboard ends training the way
+early stopping does.
 """
 
 from __future__ import annotations
 
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from . import Patches, as_list, end_run, ensure_run, eval_prefixes, with_argument
 
@@ -24,11 +25,14 @@ _patches = Patches()
 DRIVER = "lightgbm"
 
 
-def tree_stats(model: Any, iteration: int) -> Dict[str, float]:
+def tree_stats(model: Any, iteration: int, by_feature: Optional[Dict[str, float]] = None) -> Dict[str, float]:
+    """The trees one iteration added: summed split gain, deepest leaf and number of leaves (and, into
+    ``by_feature``, the gain of each split feature)."""
     try:
         dump = model.dump_model(num_iteration=1, start_iteration=iteration)
     except Exception:  # noqa: BLE001 - cross-validation boosters
         return {}
+    names = dump.get("feature_names") or []
     gain = 0.0
     depth = leaves = 0
     for info in dump.get("tree_info", []):
@@ -38,6 +42,10 @@ def tree_stats(model: Any, iteration: int) -> Dict[str, float]:
             node, level = stack.pop()
             if "split_gain" in node:
                 gain += float(node.get("split_gain") or 0.0)
+                if by_feature is not None:
+                    index = node.get("split_feature")
+                    feature = str(names[index]) if isinstance(index, int) and index < len(names) else str(index)
+                    by_feature[feature] = by_feature.get(feature, 0.0) + float(node.get("split_gain") or 0.0)
                 for side in ("left_child", "right_child"):
                     if side in node:
                         stack.append((node[side], level + 1))
@@ -77,9 +85,16 @@ class KaimeiCallback:
             now = time.perf_counter()
             values["tree/round_time"] = now - self._last
             self._last = now
+            gains: Dict[str, float] = {}
             if self._tree_stats:
-                values.update(tree_stats(env.model, env.iteration))
+                values.update(tree_stats(env.model, env.iteration, gains))
             run._log_internal(values, step=int(env.iteration))
+            if gains:
+                from ..capture.trees import tree_gain
+
+                tracker = tree_gain(run, env.model)
+                if tracker is not None:
+                    tracker.add(gains, int(env.iteration))
             run._advance_step(int(env.iteration) + 1, driver=DRIVER)
             run._remember_model(env.model)
             run._probe_hook("epoch-eval", env.model, int(env.iteration))

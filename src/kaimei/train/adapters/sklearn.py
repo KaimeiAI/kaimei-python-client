@@ -225,6 +225,9 @@ def _make_partial(original: Any) -> Any:
                     values["train/loss"] = loss
                 step = run.step
                 run._log_internal(values, step=step)
+                from ..capture.trees import sklearn_partial_fit
+
+                sklearn_partial_fit(run, self)  # layers/coef_norm on the capture schedule
                 run._advance_step(step + 1, driver=DRIVER)
                 run._remember_model(self)
                 run._probe_hook("epoch-eval", self, step)

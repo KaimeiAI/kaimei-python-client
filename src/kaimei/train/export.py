@@ -2,7 +2,8 @@
 
 The layouts follow ``GET /v1/runs/{id}/export``: ``run.json``; series as ``series/<key>.csv`` (``step,time,value``)
 for CSV, one ``series.jsonl`` or ``series.parquet`` (``key, step, time, value``) otherwise; ``distributions``,
-``events``, ``logs`` and ``findings`` beside them. Parquet needs ``pyarrow``.
+``events``, ``logs`` and ``findings`` beside them; per-layer matrices as ``layers/<measure>.csv`` (or one ``layers``
+table) and landscapes as ``landscapes/<n>-<kind>.json``. Parquet needs ``pyarrow``.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from .journal import (
     T_FILE,
     T_FINISH,
     T_ITEMS,
+    T_LANDSCAPE,
     T_MATRIX,
     T_PATCH,
     T_SCALARS,
@@ -48,6 +50,7 @@ def read_journals(directories: Sequence[Path]) -> Dict[str, Any]:
     logs: List[Any] = []
     findings: List[Any] = []
     files: List[Any] = []
+    landscapes: List[Any] = []
     for directory in directories:
         manifest = read_manifest(directory) or {}
         create = dict(manifest.get("create") or {})
@@ -79,6 +82,8 @@ def read_journals(directories: Sequence[Path]) -> Dict[str, Any]:
                         run.setdefault(key, {}).update(value)
                     else:
                         run[key] = value
+            elif record.type == T_LANDSCAPE and isinstance(record.header, dict):
+                landscapes.append(record.header)
             elif record.type == T_FILE and isinstance(record.header, dict):
                 files.append(dict(record.header, local=str(Path(directory) / str(record.header.get("path")))))
             elif record.type == T_FINISH and isinstance(record.header, dict):
@@ -95,7 +100,52 @@ def read_journals(directories: Sequence[Path]) -> Dict[str, Any]:
         "logs": logs,
         "findings": findings,
         "files": files,
+        "landscapes": landscapes,
     }
+
+
+def _write_layers(out: Path, layers: List[Dict[str, Any]], fmt: str) -> None:
+    """Per-layer matrices: ``layers/<measure>.csv`` (``step,time`` and a column per layer) for CSV, else one
+    ``layers`` table of ``key, layers, step, time, values`` rows."""
+    if not layers:
+        return
+    if fmt != "csv":
+        rows = [
+            {"key": m["key"], "layers": m["layers"], "step": step, "time": moment, "values": values}
+            for m in layers
+            for step, moment, values in zip(m["step"], m["time"], m["values"])
+        ]
+        if fmt == "jsonl":
+            _write_jsonl(out / "layers.jsonl", rows)
+        else:
+            _write_parquet(out / "layers.parquet", rows, None)
+        return
+    by_key: Dict[str, List[Dict[str, Any]]] = {}
+    for matrix in layers:
+        by_key.setdefault(matrix["key"], []).append(matrix)
+    folder = out / "layers"
+    folder.mkdir(exist_ok=True)
+    for key, matrices in by_key.items():
+        columns: List[str] = []
+        for matrix in matrices:
+            columns.extend(name for name in matrix["layers"] if name not in columns)
+        with open(folder / f"{safe_name(key.split('/', 1)[-1])}.csv", "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["step", "time"] + columns)
+            for matrix in matrices:
+                position = {name: i for i, name in enumerate(matrix["layers"])}
+                for step, moment, values in zip(matrix["step"], matrix["time"], matrix["values"]):
+                    writer.writerow([step, moment] + [values[position[c]] if c in position else "" for c in columns])
+
+
+def _write_landscapes(out: Path, landscapes: List[Dict[str, Any]]) -> None:
+    if not landscapes:
+        return
+    folder = out / "landscapes"
+    folder.mkdir(exist_ok=True)
+    for index, body in enumerate(landscapes, start=1):
+        name = f"{index:03d}-{safe_name(str(body.get('kind') or 'landscape'))}.json"
+        (folder / name).write_text(json.dumps(json_safe(body), ensure_ascii=False), encoding="utf-8")
 
 
 def export_local(directories: Sequence[Path], out: Path, fmt: str = "jsonl") -> Path:
@@ -146,6 +196,8 @@ def export_local(directories: Sequence[Path], out: Path, fmt: str = "jsonl") -> 
         _write_parquet(out / "distributions.parquet", dists, None)
         for name, rows in tables.items():
             _write_parquet(out / f"{name}.parquet", rows, None)
+    _write_layers(out, data["layers"], fmt)
+    _write_landscapes(out, data["landscapes"])
     return out
 
 

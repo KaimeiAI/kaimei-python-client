@@ -10,6 +10,7 @@
     kaimei tensorboard [--follow] LOGDIR      # mirror TensorBoard event files, one run per subdirectory
     kaimei import SOURCE TARGET               # copy past runs from W&B, MLflow, TensorBoard, Neptune, Comet, ClearML,
                                               # Aim, CSV or JSON Lines, with their original timestamps
+    kaimei landscape --run RUN --checkpoints DIR --loss MOD:FN --data MOD:NAME [--kind pca-plane]
 """
 
 from __future__ import annotations
@@ -317,6 +318,15 @@ def cmd_import(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+# --- landscape ---------------------------------------------------------------------------------------------------------
+
+
+def cmd_landscape(args: argparse.Namespace) -> int:
+    from .landscape.cli import run_cli
+
+    return run_cli(args)
+
+
 # --- the parser ---------------------------------------------------------------------------------------------------------
 
 
@@ -402,6 +412,25 @@ def parser() -> argparse.ArgumentParser:
     api(imp)
     journals(imp)
     imp.set_defaults(func=cmd_import)
+
+    land = sub.add_parser("landscape", help="compute a loss landscape from saved checkpoints and attach it to a run")
+    land.add_argument("--run", required=True, help="the run to attach it to")
+    land.add_argument("--checkpoints", required=True, help="a folder of checkpoints (the last is the centre)")
+    land.add_argument("--loss", required=True, help="module:function, loss(params, batch) (or loss(model, batch) with --model)")
+    land.add_argument("--data", required=True, help="module:name, the evaluation data (or a function returning it)")
+    land.add_argument("--kind", choices=("pca-plane", "random-plane", "line", "hessian"), default="pca-plane")
+    land.add_argument("--model", default=None, help="module:function returning the nn.Module the checkpoints load into")
+    land.add_argument("--resolution", type=int, default=31, help="grid points per side (default 31)")
+    land.add_argument("--range", type=float, default=1.0, help="random plane: from -RANGE to RANGE (default 1)")
+    land.add_argument("--batches", type=int, default=4, help="fixed evaluation batches (default 4)")
+    land.add_argument("--batch-size", type=int, default=None)
+    land.add_argument("--seed", type=int, default=0)
+    land.add_argument("--layers", action="append", default=None, help="glob of tensors to move (repeatable)")
+    land.add_argument("--out", default=None, help="also write the landscape as JSON to this file")
+    land.add_argument("--no-upload", action="store_true", help="compute (and --out) without sending")
+    land.add_argument("--unsafe-load", action="store_true", help="read checkpoints with torch.load(weights_only=False)")
+    api(land)
+    land.set_defaults(func=cmd_landscape)
     return top
 
 

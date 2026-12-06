@@ -82,6 +82,7 @@ class FakeKaimei:
         #: Answers already given to an ``Idempotency-Key``.
         self.idempotent: Dict[str, Tuple[int, Dict[str, str], Any]] = {}
         self.no_understanding_routes = False
+        self.quota_landscapes: Optional[int] = None
 
     # --- clients -------------------------------------------------------------------------------------------------
 
@@ -195,6 +196,17 @@ class FakeKaimei:
             return 200, {}, self._public(run)
         if tail == "files" and method == "POST":
             return self._file(run, headers, content)
+        if tail == "landscapes" and method == "POST":
+            key = headers.get("idempotency-key")
+            if key and key in run["landscape_keys"]:
+                return run["landscape_keys"][key]
+            answer = self._landscape(run, json.loads(content))
+            if key and answer[0] < 300:
+                run["landscape_keys"][key] = answer
+            return answer
+        if tail == "landscapes" and method == "GET":
+            rows = [{k: v for k, v in item.items() if k in ("object", "id", "kind", "label", "center_step")} for item in run["landscapes"]]
+            return 200, {}, {"object": "list", "data": rows}
         if tail == "export" and method == "GET":
             return 200, {"Content-Type": "application/zip"}, self._export(run)
         if tail == "checkpoints" and method == "POST":
@@ -317,6 +329,8 @@ class FakeKaimei:
             "defines": [],
             "summary": {},
             "files": [],
+            "landscapes": [],
+            "landscape_keys": {},
             "stop_requested": False,
             "finish": None,
             "finishes": 0,
@@ -407,6 +421,26 @@ class FakeKaimei:
         info["idempotency_key"] = headers.get("idempotency-key")
         run["files"].append(info)
         return 201, {}, {"object": "run_file", "id": f"rfl_{len(run['files'])}", "kind": info.get("kind"), "name": info.get("name")}
+
+    def _landscape(self, run: Dict[str, Any], body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
+        """Contract §7: kinds, the 8 MB cap and the per-run quota (``quota_landscapes``)."""
+        if body.get("kind") not in ("pca-plane", "random-plane", "line", "hessian"):
+            return _error(400, "invalid_landscape", "unknown kind", param="kind")
+        if len(json.dumps(body)) > 8 * 1024 * 1024:
+            return _error(413, "landscape_too_large", "over 8 MB")
+        if not str(body.get("eval_fingerprint") or "").startswith("sha256:"):
+            return _error(400, "invalid_landscape", "eval_fingerprint", param="eval_fingerprint")
+        grid = body.get("grid")
+        if grid is not None:
+            nx, ny = body["resolution"]
+            if len(grid["x"]) != nx or len(grid["y"]) != ny or len(grid["loss"]) != ny or any(len(row) != nx for row in grid["loss"]):
+                return _error(400, "invalid_landscape", "grid shape", param="grid")
+        if self.quota_landscapes is not None and len(run["landscapes"]) >= self.quota_landscapes:
+            return 403, {}, {"error": {"type": "permission_error", "code": "quota_exceeded", "message": "Landscapes per run used up.", "param": "training_landscapes", "details": {"used": len(run["landscapes"]), "limit": self.quota_landscapes, "plan": "free"}}}
+        stored = dict(body, object="landscape", id=f"lsc_{len(run['landscapes']) + 1}")
+        run["landscapes"].append(stored)
+        meta = {k: stored.get(k) for k in ("object", "id", "kind", "label", "center_step", "resolution", "eval_fingerprint", "compute_seconds")}
+        return 201, {}, dict(meta, created_at="2026-12-05T00:00:00+00:00")
 
     def _export(self, run: Dict[str, Any]) -> bytes:
         buffer = io.BytesIO()
