@@ -273,7 +273,10 @@ def _send_checkpoint(uploader: "Uploader", record: Record, pending: Dict[str, An
             "local_path": header.get("local_path"),
             "create_model": create_model,
         }
-        status, data, headers = _post(uploader, f"/v1/runs/{uploader.run_id}/checkpoints", body, record, "checkpoint")
+        # The key changes with the body: a checkpoint sent again without its model after a quota refusal is a new
+        # request, not a repeat of the refused one.
+        what = "checkpoint" if create_model else "checkpoint-metrics"
+        status, data, headers = _post(uploader, f"/v1/runs/{uploader.run_id}/checkpoints", body, record, what)
         from .uploader import _error
 
         code = _error(data).get("code")
