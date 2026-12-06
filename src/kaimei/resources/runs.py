@@ -1,0 +1,153 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Iterator, Mapping, Optional, Sequence, Union
+
+from .._objects import APIObject
+from ._base import Page, Resource, compact
+
+
+def _csv(value: Union[None, str, Sequence[str]]) -> Optional[str]:
+    if value is None or isinstance(value, str):
+        return value
+    return ",".join(str(v) for v in value)
+
+
+class Runs(Resource):
+    """Training runs (Kaimei Training). Runs are made by ``kaimei.init``; these calls read and manage them."""
+
+    def list(
+        self,
+        *,
+        project: Optional[str] = None,
+        model: Optional[str] = None,
+        status: Optional[str] = None,
+        group: Optional[str] = None,
+        tag: Optional[str] = None,
+        source: Optional[str] = None,
+        live: Optional[bool] = None,
+        q: Optional[str] = None,
+        columns: Union[None, str, Sequence[str]] = None,
+        include: Optional[str] = None,
+        sort: Optional[str] = None,
+        limit: int = 50,
+        cursor: Optional[str] = None,
+    ) -> Page:
+        """Runs in the workspace, newest first. ``columns=["val/loss"]`` adds those series to each run's summary;
+        ``include="config"`` adds config, environment and module tree."""
+        params = {
+            "project": project,
+            "model": model,
+            "status": status,
+            "group": group,
+            "tag": tag,
+            "source": source,
+            "live": live,
+            "q": q,
+            "columns": _csv(columns),
+            "include": include,
+            "sort": sort,
+            "limit": limit,
+            "cursor": cursor,
+        }
+        return self._page("/v1/runs", compact(params))
+
+    def iterate(self, **params: Any) -> Iterator[Any]:
+        params.pop("cursor", None)
+        if "columns" in params:
+            params["columns"] = _csv(params["columns"])
+        return self._iter("/v1/runs", compact(params))
+
+    def retrieve(self, run_id: str) -> APIObject:
+        """One run, with its config, environment, module tree and series summary."""
+        return self._get(f"/v1/runs/{run_id}")
+
+    get = retrieve
+
+    def update(self, run_id: str, **fields: Any) -> APIObject:
+        """Change ``name``, ``tags``, ``notes``, ``group``, ``job_type``, ``project``, ``model`` (``None`` unlinks),
+        ``config`` or ``environment`` (both merged at the top level)."""
+        return self._patch(f"/v1/runs/{run_id}", fields)
+
+    def stop(self, run_id: str, *, reason: Optional[str] = None) -> APIObject:
+        """Ask a live run to stop: its next batch or heartbeat answers ``stop_requested``, and the client's adapters
+        stop the training loop cleanly."""
+        return self._post(f"/v1/runs/{run_id}/stop", {"reason": reason})
+
+    def delete(self, run_id: str) -> APIObject:
+        """Delete a run and everything under it."""
+        return self._delete(f"/v1/runs/{run_id}")
+
+    def export(self, run_id: str, path: Union[None, str, Path] = None) -> Union[bytes, Path]:
+        """The run as a zip (``run.json``, ``series/<key>.csv``, events, findings, logs, …). With ``path`` it is
+        written there and the path returned. ``kaimei export`` turns it into JSON Lines, CSV or Parquet."""
+        content = self._client._request("GET", f"/v1/runs/{run_id}/export", raw=True)
+        if path is None:
+            return content
+        target = Path(path)
+        target.write_bytes(content)
+        return target
+
+    def series(self, run_id: str, *, prefix: Optional[str] = None, kind: Optional[str] = None) -> Any:
+        """Each series of the run with its statistics (count, last, best, …)."""
+        return self._get(f"/v1/runs/{run_id}/series", compact({"prefix": prefix, "kind": kind}))
+
+    def points(
+        self,
+        run_id: str,
+        keys: Union[str, Sequence[str]],
+        *,
+        start: Optional[int] = None,
+        end: Optional[int] = None,
+        points: Optional[int] = None,
+    ) -> APIObject:
+        """Scalar points between steps ``start`` and ``end``: raw when few, else min/max/mean envelopes."""
+        params = {"keys": _csv(keys), "from": start, "to": end, "points": points}
+        return self._get(f"/v1/runs/{run_id}/series/points", compact(params))
+
+    def events(self, run_id: str, *, kind: Optional[str] = None, limit: Optional[int] = None) -> Any:
+        return self._get(f"/v1/runs/{run_id}/events", compact({"kind": kind, "limit": limit}))
+
+    def logs(self, run_id: str, *, q: Optional[str] = None, stream: Optional[str] = None, limit: Optional[int] = None) -> Any:
+        return self._get(f"/v1/runs/{run_id}/logs", compact({"q": q, "stream": stream, "limit": limit}))
+
+    def findings(self, run_id: str, *, state: Optional[str] = None, severity: Optional[str] = None) -> Any:
+        return self._get(f"/v1/runs/{run_id}/findings", compact({"state": state, "severity": severity}))
+
+    def compare(self, runs: Sequence[str], keys: Union[str, Sequence[str]], *, points: Optional[int] = None) -> APIObject:
+        """One or more series across up to 100 runs, on one step axis."""
+        params: Mapping[str, Any] = compact({"runs": _csv(runs), "keys": _csv(keys), "points": points}) or {}
+        return self._get("/v1/runs/compare/points", params)
+
+    def layers(
+        self,
+        run_id: str,
+        key: str = "layers/grad_norm",
+        *,
+        start: Optional[int] = None,
+        end: Optional[int] = None,
+        rows: Optional[int] = None,
+        agg: Optional[str] = None,
+    ) -> APIObject:
+        """A per-layer matrix (captures × layers), downsampled to at most ``rows`` captures by ``agg``
+        (``mean``, ``max`` or ``last``)."""
+        params = {"key": key, "from": start, "to": end, "rows": rows, "agg": agg}
+        return self._get(f"/v1/runs/{run_id}/layers", compact(params))
+
+    def distributions(
+        self, run_id: str, key: str, *, start: Optional[int] = None, end: Optional[int] = None, points: Optional[int] = None
+    ) -> APIObject:
+        """A distribution series: its 9 quantiles per step, and its histograms."""
+        params = {"key": key, "from": start, "to": end, "points": points}
+        return self._get(f"/v1/runs/{run_id}/distributions", compact(params))
+
+    def landscapes(self, run_id: str) -> Any:
+        """The run's landscapes (metadata; ``landscape(run_id, id)`` has the grid)."""
+        return self._get(f"/v1/runs/{run_id}/landscapes")
+
+    def landscape(self, run_id: str, landscape_id: str) -> APIObject:
+        return self._get(f"/v1/runs/{run_id}/landscapes/{landscape_id}")
+
+    def create_landscape(self, run_id: str, body: Mapping[str, Any]) -> APIObject:
+        """Attach a landscape computed elsewhere (``kaimei.train.landscape.calculate`` makes the body)."""
+        return self._post(f"/v1/runs/{run_id}/landscapes", dict(body))

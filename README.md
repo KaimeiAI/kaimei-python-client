@@ -60,7 +60,8 @@ For a self-hosted or local Kaimei API, pass its address:
 client = Kaimei(api_key="km_test_...", base_url="http://localhost:8000")
 ```
 
-`KAIMEI_API_KEY` and `KAIMEI_BASE_URL` are read from the environment when arguments are omitted.
+`KAIMEI_API_KEY` and `KAIMEI_BASE_URL` are read from the environment when arguments are omitted, and failing
+those, the key `kaimei login` stored.
 
 Create an API key in the [dashboard](https://dashboard.kaimei.ai) (session login). Keys cannot create other keys.
 
@@ -821,6 +822,272 @@ People who review decisions and build nothing can be given the `reviewer` role
 (`client.organization.invite(email=..., role="reviewer")`): they read everything, can explain a logged decision
 and save its record, draft and approve reason tables, and change nothing else.
 
+## Training monitoring
+
+Kaimei Training follows a model while it trains: curves, config, environment, console and hardware load, live in
+the dashboard, with health checks on every run. Two lines give any Python training loop live tracking:
+
+```python
+import kaimei
+
+run = kaimei.init(project="credit-risk", config={"lr": 3e-4, "batch_size": 256})
+kaimei.autolog()                       # hooks every supported framework that is (or later gets) imported
+
+for epoch in range(30):
+    for batch in loader:
+        loss = train_step(batch)
+        run.log({"train/loss": loss})  # a GPU tensor is fine: it is read on a background thread, never here
+    run.log({"val/loss": val_loss, "val/auc": val_auc}, epoch=epoch)
+    if run.stop_requested:             # Stop pressed in the dashboard, or a finding in run.policy(stop_on=...)
+        break
+run.finish(model="credit-risk")        # optional: links the run to a registered model
+```
+
+`kaimei.init` is also a context manager: a block that raises marks the run `failed`, with the exception's type,
+message and last traceback lines. A run still open when the program exits is finished for you (`failed` if the
+program died of an exception). Nothing here raises into training or waits on the network: `log` only appends to a
+buffer, a background thread writes it to a local journal every second, and another uploads it.
+
+**What `log` takes.** Python and NumPy numbers; one-value tensors from PyTorch, JAX and TensorFlow (read off the
+training thread, so no device sync); arrays and multi-value tensors, which become distributions (9 quantiles and a
+64-bin histogram); `kaimei.Image`, `kaimei.Text` and `kaimei.Table`, which become run files; nested dicts, as
+`outer/inner` keys. Without `step=`, an adapter's optimizer step is used; with none, each call takes the next step,
+as in W&B (`commit=False` adds to the current one). `epoch=` also records `axis/epoch`.
+
+**Other run calls.** `run.config` (dict-like; text under secret-looking keys such as `api_key`, `token` or
+`password` is masked before it leaves the machine), `run.summary`, `run.tags`, `run.notes`, `run.define(key,
+goal="max")`, `run.event(kind, **payload)`, `run.note(text)`, `run.alert(title, text, severity="high")` (a
+finding of your own), `run.dataset(name, fingerprint)`, `run.watch(model)` (the module tree: names, types and
+shapes, never weights), `run.checkpoint(model)`, `run.probe(examples, labels)`, `run.on_finding(callback)` and
+`run.policy(stop_on=["non_finite"])`, which stops the run when such a finding arrives, even offline. `kaimei.log`,
+`kaimei.finish` and `kaimei.run` act on the current run.
+
+### Sync modes
+
+| `sync=` | During training | When the run reaches Kaimei | If the process dies |
+| --- | --- | --- | --- |
+| `"live"` (default) | Journal on disk; a background thread uploads every 2 seconds or 1,000 points; a heartbeat every 30 seconds | Within seconds | Already uploaded; Kaimei marks it crashed after 5 missed heartbeats; `kaimei sync` sends any tail |
+| `"after"` | Journal only; one request at start reserves the run id | At `finish()` or exit, with a progress bar | `kaimei sync` uploads the journal |
+| `"offline"` | Journal only; no network at all | When you run `kaimei sync` | Nothing is lost |
+
+Every mode writes the same journal first: `./kaimei-runs/<run id>/` (or `dir=`, or `KAIMEI_DIR`), append-only,
+checksummed, flushed every second, so a crash loses at most a second and a live run that loses its network keeps
+training and catches up. Batches carry their writer's sequence number, so a batch sent twice is stored once. A quota
+refusal or a rate limit is said once; the journal keeps everything and the upload resumes when there is room.
+
+### What is captured with no code
+
+Python, OS, CPU and GPU models, installed packages, git commit, branch, remote (without credentials) and a dirty
+flag (the diff only with `code="diff"`), the command line with secret-looking values masked, and console output
+with common token formats scrubbed (`console=False` turns it off). Environment variables are never read. Hardware
+load comes every 10 seconds as `system/cpu_percent`, `system/memory_percent` and, through NVML,
+`system/gpu<i>/util`, `memory_percent`, `temp_c` and `power_w` (`pip install "kaimei[train]"` adds `psutil` and
+`nvidia-ml-py`). Each of these has a switch on `kaimei.init`: `environment=`, `code=`, `argv=`, `console=`,
+`hardware=`.
+
+### Frameworks
+
+`kaimei.autolog()` hooks each of these; the classes also work on their own. While a run is open everything goes to
+it; a framework with a clear start and end that trains with no run open gets a run of its own.
+
+| Framework | Hook | Logged with no code |
+| --- | --- | --- |
+| PyTorch, plain loops | global optimizer step hooks; `Tensor.backward`; `clip_grad_norm_`; `GradScaler` | steps, `train/loss`, `opt/lr` per group, `opt/momentum`, `opt/grad_norm`, `opt/clipped`, `opt/loss_scale`, `opt/skipped`, `perf/steps_per_sec` |
+| PyTorch Lightning | `kaimei.train.adapters.lightning`: `KaimeiLogger`, `KaimeiCallback` | everything Lightning logs, hyperparameters, learning rates, epochs, validation, checkpoints, module tree |
+| Hugging Face Transformers (TRL, PEFT, sentence-transformers) | `kaimei.train.adapters.transformers.KaimeiCallback` | `train/loss`, `opt/lr`, `opt/grad_norm`, `eval/*`, training arguments and model config, checkpoints |
+| Accelerate | `kaimei.train.adapters.accelerate.KaimeiTracker` for `log_with=` | whatever is sent to the tracker |
+| Keras 3 and tf.keras | `kaimei.train.adapters.keras.KaimeiCallback` | batch and epoch logs, `val/*`, `opt/lr`, module tree |
+| XGBoost, LightGBM, CatBoost | their callbacks, in `kaimei.train.adapters.xgboost`, `.lightgbm`, `.catboost` | every evaluation set's metrics per round; `tree/gain`, `tree/depth`, `tree/leaves`, `tree/round_time` |
+| scikit-learn | wrapped `fit` and `partial_fit` | parameters, fit time, `loss_curve_`, `validation_scores_`, boosting scores; `*SearchCV`: one run per candidate, grouped |
+| scipy.optimize | `callback=run.scipy_callback()` | objective, gradient norm, step size per iteration |
+| Optuna | `Study.optimize` | one run per trial, grouped by study; `trial.report` as `objective` |
+| Stable-Baselines3 | `kaimei.train.adapters.sb3.KaimeiCallback` | everything SB3 records (returns, losses, entropy, KL, fps) at each step count |
+| TensorBoard | `SummaryWriter` (PyTorch, tensorboardX) and `tf.summary` mirrored | scalars, histograms, text, images, hyperparameters |
+
+Each adapter stops its framework's loop cleanly when the run is asked to stop (Lightning's `should_stop`, the
+trainer's `should_training_stop`, Keras's `stop_training`, a boosting callback's early stop). A plain loop checks
+`run.stop_requested`.
+
+### Health checks and auto-stop
+
+Kaimei runs 30 health checks on every run. The five that may need to act at once also run here, on the journal
+thread, so they work with no network: `non_finite` (NaN or infinity in a loss or the gradient norm), `divergence`
+(the smoothed training loss far above its lowest and still rising), `loss_spike`, `exploding_gradients` and
+`loss_scale_collapse` (mixed precision's loss scale at its floor, or many steps skipped). None but `non_finite` fires
+in a run's first 200 steps, and each uses the run's own median and spread, so false alarms stay rare. A non-finite
+value is seen within milliseconds; the rest within a second of the points that show it.
+
+```python
+run.on_finding(lambda f: print(f.detector, f.severity, f.title))   # the client's findings and Kaimei's
+run.policy(stop_on=["non_finite", "divergence"], checkpoint_on_stop=True)
+```
+
+`policy` stops the run when a finding from one of those checks arrives, whichever side found it (`"*"` for any);
+`run.stop_requested` turns true and every adapter stops its loop. Auto-stop is off until you set a policy.
+`checkpoint_on_stop=True` also takes a checkpoint of the watched model when the run is asked to stop, on the
+training thread, between steps. The client's findings reach Kaimei with the next batch (`source: "client"`).
+
+### Checkpoints and probe sets
+
+```python
+run.probe(x_hard, labels=y_hard, ids=hard_ids, model=model)   # inputs stay here: Kaimei gets ids, labels, a hash
+for epoch in range(30):
+    ...
+    run.log({"val/loss": val_loss}, epoch=epoch)               # a new epoch: the probe set is evaluated
+    run.checkpoint(model, label=f"epoch-{epoch}")              # "auto": structure, weights as shapes and statistics
+```
+
+`run.checkpoint(model, label=None, upload="auto", step=None)` always records the step's metrics (the last value of
+each series) and a `checkpoint` event. `upload="auto"` also sends the model's Kaimei structure with every weight
+summarised as its shape and statistics, so Anatomy draws that checkpoint and no weight value leaves the machine;
+`"structure"` sends the weights too, so Kaimei can run the checkpoint; `"results"` sends only the probe sets'
+predictions; `"none"` sends the metrics and `path=` (your own checkpoint file). The structure is read on the calling
+thread (`structure={"input_shape": ...}` helps a model that needs it) and uploaded in the background to a hidden
+checkpoint model, through the same code as `client.models.upload_structure`. A plan out of checkpoint structures,
+or a model Kaimei can't read, is said once; the checkpoint keeps its metrics and training goes on.
+
+`run.probe(examples, labels=None, ids=None, every="epoch", send_inputs=False)` tracks chosen examples across
+training: their predictions are computed here at every epoch (or `"eval"`, `"checkpoint"`, or every `N` steps) and
+sent for data maps and per-example learning curves. PyTorch outputs become class probabilities (softmax or sigmoid)
+or values; Keras uses `predict`, scikit-learn `predict_proba` or `predict`, XGBoost and LightGBM the model at its
+current round. The adapters evaluate at their epochs and evaluations; a custom loop calls
+`run.evaluate_probes(model)`. Inputs leave the machine only with `send_inputs=True` (as a run file). Checkpoints and
+probe results are journal records like any other, so offline runs send them with `kaimei sync`, and each is sent
+once.
+
+### Moving to Kaimei
+
+**From W&B, one changed line.** `import kaimei.compat.wandb as wandb` runs a W&B script on Kaimei: `init`, `log`
+(numbers, tensors, `wandb.Image`, `wandb.Histogram`, `wandb.Table`), `config`, `summary`, `define_metric`, `watch`,
+`alert`, `finish` and `wandb.run` map onto a Kaimei run (`source: "wandb"`). For libraries that import `wandb`
+themselves, such as the Hugging Face trainer with `report_to="wandb"`:
+
+```python
+import kaimei.compat.wandb
+kaimei.compat.wandb.install()          # `import wandb` now finds Kaimei's module; call it before the trainer is made
+```
+
+`tee=True` (on `install`, `init` or `configure`, or `KAIMEI_WANDB_TEE=1`) keeps writing to W&B as well, so a team
+can run both for a while. Calls Kaimei doesn't do (artifacts, `wandb.plot`, sweeps, `Video`) warn once and do
+nothing; none of it ever raises into training. `configure(client=..., sync=..., dir=...)` passes options to the runs
+it makes.
+
+**Past runs, one command.** `kaimei import <source> <target>` copies runs with their original timestamps, so they
+replay like native ones (`source: "import"`, and `imported_from` names where each came from). Credentials stay on
+this machine. An import is resumable (`kaimei-runs/imports/` keeps its progress), a second one skips runs already
+copied, and sources are paced (`--rate`) with their rate limits waited out. Runs still going are left for a later
+import (`--include-running` takes them as they are); `--offline` writes journals for `kaimei sync` instead.
+
+| Source | Command | Brings over |
+| --- | --- | --- |
+| W&B | `kaimei import wandb ENTITY/PROJECT` (`WANDB_API_KEY`) | config, summary, tags, notes, group, full unsampled history (`scan_history`), histograms, system metrics, the file and artifact lists |
+| MLflow | `kaimei import mlflow ./mlruns` or `... https://mlflow.example.com` (`MLFLOW_TRACKING_TOKEN`) | params, tags, notes, parent runs, every metric's full history, system metrics, artifacts (copied up to 16 MB from a folder, listed from a server) |
+| TensorBoard | `kaimei import tensorboard ./runs` | scalars, histograms, text, images, hyperparameters, one run per event folder |
+| Neptune | `kaimei import neptune ./neptune-export` | fields and series from an export taken before Neptune closed (layouts below) |
+| Comet | `kaimei import comet WORKSPACE/PROJECT` (`COMET_API_KEY`) | parameters, metrics with their times, others, the asset list |
+| ClearML | `kaimei import clearml PROJECT` | parameters, reported scalars, tags, the artifact list |
+| Aim | `kaimei import aim ./repo` | hyperparameters, metrics by context, tags |
+| CSV, JSON Lines | `kaimei import csv PATH` (or `jsonl`) | series, config, summary, events |
+
+**CSV and JSON Lines.** A file is one run, named after it: *wide*, a row per step (`step` or `_step`; a time in
+`time`, `timestamp` or `_timestamp` as epoch seconds, milliseconds or ISO-8601; every other numeric column a series;
+JSON Lines rows may nest), or *long*, a point per row (`key`, `value`, and optionally `step`, a time, and a `run`
+column that splits the file into runs). A folder is several runs: `runs.csv` or `runs.jsonl` (`id`, `name`,
+`project`, `group`, `job_type`, `tags`, `notes`, `status`, `started_at`, `ended_at`, `config` and `summary` as JSON,
+or `config.<name>` columns), `metrics.csv`/`.jsonl` in long form with a `run` column and/or a `<run id>.csv`/`.jsonl`
+per run, and `events.jsonl` (`run`, `kind`, `step`, `time`, `payload`).
+
+**Neptune exports.** Either a folder per run (`<project>/<run id>/run.json` holding the run's fields, nested or as
+`sys/id`-style paths, and `series/<field path>.csv` with `step,value,timestamp`), as fetching each run's fields
+and series values writes them; or tables (`metrics.csv` in long form with `experiment`, `attribute`, `step`,
+`value`, `absolute_time`, as `neptune_query` returns them, and optionally `runs.csv` with a row of fields per run).
+`sys/name`, `sys/creation_time`, `sys/ping_time`, `sys/tags`, `sys/description` and `sys/failed` describe the
+run; `monitoring/*` becomes its `system/` series; every other field is config.
+
+### Inside the network: per-layer internals
+
+With `detail="standard"` (the default) every watched model gets per-layer statistics on a schedule: every 10 steps
+for the first 500, then every 50. Lightning, Hugging Face and Keras watch their model by themselves under
+`kaimei.autolog()`, and a plain PyTorch loop's optimizer is matched to the module it trains; otherwise call
+`run.watch(model, optimizer)`. Each measure is a layers × steps matrix (`layers/<measure>`, one column per
+parameter, or per module for activations), and distributions are `dist/<grad|weight|update|act>/<tensor>`.
+
+| `detail=` | What each capture records |
+| --- | --- |
+| `"metrics"` | nothing per layer (the module tree only) |
+| `"standard"` | gradient norm, weight norm, update ratio (size of the step over size of the weights), share of exactly-zero gradients, non-finite values; boosted trees: split gain by feature per round (`layers/tree_gain`); scikit-learn: coefficient norms (`layers/coef_norm`) |
+| `"full"` | adds distributions of gradients, weights and updates (9 quantiles each capture, 64-bin histograms every 10th), activations per module (mean, spread, share of zeros, share saturated for tanh and sigmoid, largest value), attention entropy per head, Adam moment norms and effective step size, loss scale, batch-norm drift |
+| `"max"` | adds per-example losses (a distribution, and the hardest examples by id: `run.batch_ids(ids)`) and the gradient noise scale; ignores the overhead budget |
+
+```python
+run = kaimei.init(project="credit-risk", detail="full")
+run.watch(model, optimizer, layers=["encoder.*", "head.*"])  # glob patterns; at most 2,000 tensors (max_tensors=)
+```
+
+Statistics are computed on the device in a few fused operations (`torch._foreach_norm` covers every tensor in one
+launch) and copied off asynchronously; a background thread turns them into numbers, so the training thread never
+waits. The update ratio is read from SGD, Adam or AdamW state, with no copy of the weights; for other optimizers
+`update="exact"` copies the updated weights before each capture step (memory the size of the weights) to get it.
+An overhead governor compares each capture's cost with the step time, and past the budget
+(`overhead=0.03`) doubles the intervals (under a quarter of it, halves them again) and records a `governor` event;
+the first capture, which loads what later ones reuse, is left out. The run's summary says what capture cost.
+With data parallelism only rank 0 captures; with FSDP, FSDP2, tensor parallelism or ZeRO-3 each rank sums its shards
+and one all-reduce makes whole-tensor numbers. That needs the model watched on every rank (the Hugging Face and
+Lightning adapters do it; in a loop of your own, call `run.watch` on every rank): the ranks agree at the first capture,
+and when one doesn't watch, no rank issues a collective and rank 0 records its own shards' numbers, saying so once. Keras models get the same with `kaimei.keras.instrument(model)` (by
+itself under autolog), and JAX with an Optax transformation that measures inside `jit`:
+
+```python
+tx = kaimei.jax.monitor(optax.adam(1e-3))   # gradients, weights and updates, on capture steps only
+```
+
+### Loss landscapes
+
+`run.landscape(...)` computes the loss surface around the model in your process, on fixed evaluation batches chosen
+by a seed (their fingerprint is stored with each result), and restores the weights exactly afterwards:
+
+```python
+loss = lambda model, batch: F.cross_entropy(model(batch[0]), batch[1])
+run.landscape("step-probe", every=1000, loss=loss, data=val_set)     # loss after 0.25 to 4 times the last update
+run.landscape("sharpness", every="epoch", loss=loss, data=val_set)   # top Hessian eigenvalue, beside 2 / lr
+run.landscape("trajectory", at="end", loss=loss, data=val_set)       # the path on its own plane, at finish()
+run.landscape("random-plane", loss=loss, data=val_set)               # now: a 31 × 31 grid, filter-normalised
+```
+
+| Kind | What it computes |
+| --- | --- |
+| `"random-plane"` | the loss on a grid over two random directions, normalised filter by filter (Li et al. 2018) |
+| `"trajectory"` (`"pca-plane"`) | up to 40 snapshots kept on disk in 16 bits during training; the plane of their two leading principal directions, the snapshots' exact positions on it, the share of movement it explains, and the grid |
+| `"line"` | the loss from `start` (`"init"`, a state dict or a file) to `end` (default: the weights at that moment) |
+| `"hessian"` | top eigenvalues (Lanczos), trace (Hutchinson) and spectral density (stochastic Lanczos quadrature) |
+| `"sharpness"`, `"noise-scale"`, `"step-probe"` | `landscape/sharpness` and `stability_line`, `landscape/noise_scale` (McCandlish et al. 2018), `landscape/step_probe/x<k>` series |
+
+Grids, lines and spectra are written to the journal and uploaded like everything else (offline runs send them with
+`kaimei sync`). `kaimei.train.landscape.calculate(kind, model, data, loss=...)` computes one without a run. Any model
+whose parameters can be read and set takes part: PyTorch modules, Keras models, JAX pytrees, scikit-learn
+coefficients, scipy-style vectors, or an object with `params()`, `set_params(arrays)` and `loss(batch)`. A landscape
+is a slice through two of millions of directions: an illustration, not a proof.
+
+### The `kaimei` command
+
+```bash
+kaimei login                                  # store an API key for this machine (KAIMEI_API_KEY still wins)
+kaimei sync [DIR | RUN ...]                   # upload offline runs, and whatever a crash left behind
+kaimei runs ls [--local]                      # runs in Kaimei, or the journals on this machine
+kaimei export RUN --format parquet            # a run as JSON Lines, CSV or Parquet (pyarrow), from Kaimei or its journal
+kaimei gc [--dry-run]                         # delete journals Kaimei already holds in full
+kaimei tensorboard --follow ./runs            # mirror TensorBoard event files live, one run per subdirectory
+kaimei import wandb acme/churn                # copy past runs (W&B, MLflow, TensorBoard, Neptune, Comet, ClearML, Aim, CSV)
+kaimei landscape --run RUN --checkpoints ./ckpt --loss train:loss_fn --data train:eval_batches --kind pca-plane
+```
+
+`kaimei landscape` computes a landscape from saved checkpoints on any machine and attaches it to a run: `--loss` is
+`loss_fn(params, batch)` over a checkpoint's parameter dict (or `loss_fn(model, batch)` with `--model
+module:make_model`), `--data` the evaluation data.
+
+`client.runs` lists, reads, updates, stops, deletes and exports runs from code that already holds a client, and
+reads per-layer matrices (`layers`), distributions and landscapes.
+
 ## Resources
 
 | Attribute | Endpoints |
@@ -838,6 +1105,7 @@ and save its record, draft and approve reason tables, and change nothing else.
 | `client.organizations` | `/v1/organizations` (your organizations, joining by domain, `join-domain/confirm`) |
 | `client.invitations` | `/v1/invitations` (invitations sent to you) |
 | `client.projects` | `/v1/projects` (`include="summary"`, `overview(project)`) |
+| `client.runs` | `/v1/runs` (training runs: `list`, `get`, `update`, `stop`, `delete`, `export`, `series`, `points`) |
 | `client.health()` | `/health` |
 
 Errors raise `kaimei.KaimeiError` subclasses (`AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `RateLimitError`, …) and expose `.code`, `.type`, `.status_code`, `.request_id` (quote it when asking for help) and `.retry_after` (seconds the API asked you to wait, when it said). `PermissionError` remains an alias of `PermissionDeniedError`.
