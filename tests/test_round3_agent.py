@@ -56,7 +56,9 @@ def numbers(value, found=None):
             raw = np.frombuffer(base64.b64decode(value["data"]), dtype=np.uint8).astype(float)
             found.extend((low + raw / 255.0 * (high - low)).tolist())
         for key, item in value.items():
-            if key != "data":
+            # forward_ms is how long the pass took: no number of the model's, and one that now and then came within
+            # 5e-6 of a weight, so the count of what was told failed by chance.
+            if key not in ("data", "forward_ms"):
                 numbers(item, found)
     elif isinstance(value, (list, tuple)):
         for item in value:

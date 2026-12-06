@@ -146,6 +146,7 @@ def test_gc_deletes_only_what_kaimei_holds(api, tmp_path: Path, capsys) -> None:
 
 def test_tensorboard_command(tmp_path: Path, capsys) -> None:
     pytest.importorskip("torch")
+    pytest.importorskip("tensorboard")  # PyTorch's SummaryWriter needs it
     from torch.utils.tensorboard import SummaryWriter
 
     writer = SummaryWriter(str(tmp_path / "logs" / "exp"))

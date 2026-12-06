@@ -665,6 +665,7 @@ def test_tensorboard_writers_are_mirrored(tmp_path: Path, module: str) -> None:
 def _write_events(folder: Path, steps: int = 4) -> None:
     torch = pytest.importorskip("torch")
     np = pytest.importorskip("numpy")
+    pytest.importorskip("tensorboard")  # PyTorch's SummaryWriter needs it (not Kaimei's minimal reader)
     from torch.utils.tensorboard import SummaryWriter
 
     writer = SummaryWriter(str(folder))
@@ -708,6 +709,7 @@ def test_tensorboard_event_files_become_runs(tmp_path: Path, monkeypatch, reader
 
 def test_tensorboard_follow_tails_new_events(tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
+    pytest.importorskip("tensorboard")
     from torch.utils.tensorboard import SummaryWriter
 
     from kaimei.train.importers import tensorboard as T

@@ -462,11 +462,31 @@ def process_info(pid: int) -> Tuple[Optional[bool], Optional[float]]:
         except ProcessLookupError:
             return False, None
         except PermissionError:
-            return True, None
+            pass  # another user's process: it runs
         except OSError:
             return None, None
-        return True, None
+        state, started = _proc_stat(pid)
+        return (False, None) if state == "Z" else (True, started)
     return None, None
+
+
+def _proc_stat(pid: int) -> Tuple[Optional[str], Optional[float]]:
+    """Linux without psutil: process ``pid``'s state letter and start time (epoch seconds) from ``/proc``, as psutil
+    reads them (the boot time plus the start's clock ticks since boot); (None, None) where there is no ``/proc``."""
+    import sys
+
+    if sys.platform == "win32":  # no /proc, and no os.sysconf for mypy to find
+        return None, None
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            # The command name, in parentheses, may hold spaces and parentheses: the fields start after the last ")".
+            fields = handle.read().rsplit(b")", 1)[1].split()
+        with open("/proc/stat", "rb") as handle:
+            boot = next(float(line.split()[1]) for line in handle if line.startswith(b"btime "))
+        state = fields[0].decode("ascii", "replace")
+        return state, boot + int(fields[19]) / os.sysconf("SC_CLK_TCK")  # field 22 of the line: starttime
+    except (OSError, ValueError, IndexError, StopIteration, AttributeError):
+        return None, None
 
 
 def _windows_process(pid: int) -> Tuple[Optional[bool], Optional[float]]:

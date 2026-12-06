@@ -106,11 +106,29 @@ def test_checkpoint_structure_sends_every_weight_through_the_structure_upload(fa
     assert len(stored["tensors"]) == 1
     [(key, tensor)] = stored["tensors"].items()
     assert tensor["shape"] == "300,300" and tensor["dtype"] == "f32"
-    first = next(layer for layer in stored["structure"]["layers"] if "weight" in layer)
-    assert first["weight"]["$tensor"] == key
-    second = [layer for layer in stored["structure"]["layers"] if "weight" in layer][1]
+    first, second = _weights(stored["structure"])[:2]
+    assert first["$tensor"] == key
     expected = model[2].weight.detach().numpy()
-    assert np.allclose(np.asarray(second["weight"], dtype=np.float32), expected, atol=1e-6)
+    assert np.allclose(_values(np, second), expected, atol=1e-6)
+
+
+def _weights(structure: Dict[str, Any]) -> List[Any]:
+    """A structure's weights in order: its layers' own (Kaimei's readers), or its graph's constants (the ONNX route,
+    which a PyTorch model takes when onnx is installed)."""
+    if "layers" in structure:
+        return [layer["weight"] for layer in structure["layers"] if "weight" in layer]
+    return [value for name, value in structure["graph"]["constants"].items() if name.endswith("weight")]
+
+
+def _values(np: Any, held: Any) -> Any:
+    """A weight's numbers, however the structure holds them: a list, base64 float32 (``$b64``) or ``data``."""
+    import base64
+
+    if isinstance(held, dict) and "$b64" in held:
+        return np.frombuffer(base64.b64decode(held["$b64"]), dtype=np.float32).reshape(held["shape"])
+    if isinstance(held, dict) and "data" in held:
+        return np.asarray(held["data"], dtype=np.float32).reshape(held["shape"])
+    return np.asarray(held, dtype=np.float32)
 
 
 def test_checkpoint_results_sends_probe_predictions_only(fake, tmp_path: Path) -> None:
