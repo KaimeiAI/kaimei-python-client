@@ -66,8 +66,15 @@ def new_writer_id() -> str:
     return "wr_" + secrets.token_hex(8)
 
 
+#: Kaimei's own optimizer, hardware, throughput and axis keys are measurements, not metrics to improve (as the API
+#: has it): ``opt/loss_scale`` holds "loss" but has no better direction.
+_NO_GOAL_PREFIXES = ("opt/", "system/", "perf/", "axis/")
+
+
 def default_goal(key: str) -> str:
     """The contract's default goal for a series key: losses and errors fall, scores rise, the rest is ``none``."""
+    if key.startswith(_NO_GOAL_PREFIXES):
+        return "none"
     low = key.lower()
     if any(word in low for word in _MIN_WORDS):
         return "min"

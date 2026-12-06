@@ -256,6 +256,8 @@ def test_goal_defaults_follow_the_contract() -> None:
     assert default_goal("train/loss") == "min" and default_goal("val/rmse") == "min"
     assert default_goal("val/acc") == "max" and default_goal("rollout/reward") == "max"
     assert default_goal("system/cpu_percent") == "none"
+    # Kaimei's own measurements have no better direction, whatever words they hold (found end to end).
+    assert default_goal("opt/loss_scale") == "none" and default_goal("perf/steps_per_sec") == "none"
 
 
 # --- sync modes ----------------------------------------------------------------------------------------------------
