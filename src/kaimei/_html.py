@@ -22,7 +22,18 @@ import math
 import os
 from datetime import datetime, timedelta
 from html import escape
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 from urllib.parse import quote
 
 from ._inline import inline_styles
@@ -1400,8 +1411,8 @@ def _method_comparison(data: Mapping[str, Any]) -> str:
         if not found:
             found = {str(row.get("feature")): _float(_map(row.get("attributions")).get(method)) for row in table}
         ranked = sorted(((name, value) for name, value in found.items() if value is not None), key=lambda kv: -abs(kv[1]))[:3]
-        inputs = _map(explanation.get("input"))
-        return [(name, _bar_input(inputs.get(name)), value) for name, value in ranked]
+        inputs, masked = _map(explanation.get("input")), _masked(explanation)
+        return [(name, "hidden" if name in masked else _bar_input(inputs.get(name)), value) for name, value in ranked]
 
     tops = [top_three(index, method) for index, method in enumerate(methods)]
     scale = max([abs(value) for rows in tops for _, _, value in rows] + [0.0])
@@ -1500,10 +1511,11 @@ def _explanation(data: Mapping[str, Any]) -> str:
     if isinstance(counterfactual, Mapping) and counterfactual:
         name = "score" if (data.get("output") or {}).get("uncalibrated") else "P"
         quantity = f"{name}({target})" if classification and isinstance(target, str) else None
-        out.append(_counterfactual(counterfactual, classification, quantity))
+        out.append(_counterfactual(counterfactual, classification, quantity, _masked(data)))
 
     if inputs:
-        out.append(_details("Input", _kv_table((k, _e(_input_text(v))) for k, v in inputs.items()), note=f"{len(inputs)} features"))
+        masked = _masked(data)
+        out.append(_details("Input", _kv_table((k, _input_cell(k, v, masked)) for k, v in inputs.items()), note=f"{len(inputs)} features"))
     out.append(_raw_json("JSON", data, note="arrays elided; to_json() has everything"))
     left = f"Logged as <span class=km-mono>{_e(data.get('id') or '—')}</span>"
     if data.get("model_id"):
@@ -1901,6 +1913,7 @@ def _token_strip(parts: Sequence[Mapping[str, Any]]) -> str:
 
 def _attribution_rows(data: Mapping[str, Any], inputs: Mapping[str, Any]) -> List[Tuple[str, Optional[str], float]]:
     rows: List[Tuple[str, Optional[str], float]] = []
+    masked = _masked(data)
     top = [f for f in (data.get("top_features") or []) if isinstance(f, Mapping)]
     seen = set()
     for feature in top:
@@ -1908,13 +1921,32 @@ def _attribution_rows(data: Mapping[str, Any], inputs: Mapping[str, Any]) -> Lis
         value = _float(feature.get("attribution"))
         if value is None:
             value = _float(feature.get("mean_attribution")) or _float(feature.get("mean_abs_attribution")) or 0.0
-        rows.append((name, _bar_input(feature.get("value", inputs.get(name))), value))
+        shown = "hidden" if name in masked else _bar_input(feature.get("value", inputs.get(name)))
+        rows.append((name, shown, value))
         seen.add(name)
     attributions = _map(data.get("attributions"))
     rest = [(str(k), _float(v) or 0.0) for k, v in attributions.items() if str(k) not in seen]
     rest.sort(key=lambda kv: -abs(kv[1]))
-    rows.extend((name, _bar_input(inputs.get(name)), value) for name, value in rest)
+    rows.extend((name, "hidden" if name in masked else _bar_input(inputs.get(name)), value) for name, value in rest)
     return rows
+
+
+def _masked(data: Mapping[str, Any]) -> FrozenSet[str]:
+    """The inputs marked sensitive that this caller may not see: the API sends them as ``null`` and names them in
+    ``masked_inputs`` (Kaimei API 1.14.0)."""
+    return frozenset(str(name) for name in (data.get("masked_inputs") or []) if name is not None)
+
+
+#: An input the API did not show this caller, in place of its value.
+_HIDDEN = (
+    '<span class="km-muted" title="Marked sensitive. Members, reviewers and API keys with sensitive-inputs:read '
+    'see it.">hidden</span>'
+)
+
+
+def _input_cell(name: Any, value: Any, masked: FrozenSet[str]) -> str:
+    """An input's value as a table cell, or that it was hidden."""
+    return _HIDDEN if str(name) in masked else _e(_input_text(value))
 
 
 def _bar_input(value: Any) -> Optional[str]:
@@ -1939,8 +1971,11 @@ def _tabular_lead(data: Mapping[str, Any]) -> str:
         return ""
 
 
-def _counterfactual(cf: Mapping[str, Any], classification: bool, quantity: Optional[str] = None) -> str:
-    """The what-if search. ``quantity`` names the output it moves, e.g. ``P(survived)``."""
+def _counterfactual(
+    cf: Mapping[str, Any], classification: bool, quantity: Optional[str] = None, masked: FrozenSet[str] = frozenset()
+) -> str:
+    """The what-if search. ``quantity`` names the output it moves, e.g. ``P(survived)``. A change to an input in
+    ``masked`` shows its values as hidden."""
     changes = [c for c in (cf.get("changes") or []) if isinstance(c, Mapping)]
     found = bool(cf.get("found"))
     lines = []
@@ -1953,9 +1988,13 @@ def _counterfactual(cf: Mapping[str, Any], classification: bool, quantity: Optio
             value = pct(after, 1) if classification else fmt_number(after, 3)
             tail = f' <span class="km-faint">→ {_e(quantity) + " " if quantity else ""}{value}'
             tail += f" · {_e(label_after)}</span>" if label_after else "</span>"
+        if feature in masked:
+            was, becomes = _HIDDEN, _HIDDEN
+        else:
+            was, becomes = f'<b>{_e(fmt_value(change.get("from")))}</b>', f'<b>{_e(fmt_value(change.get("to")))}</b>'
         lines.append(
-            f'<div><span class="km-arrow">→</span><span>Set <b>{_e(feature)}</b> from <b>{_e(fmt_value(change.get("from")))}</b> '
-            f'<span class="km-faint">→</span> <b>{_e(fmt_value(change.get("to")))}</b>{tail}</span></div>'
+            f'<div><span class="km-arrow">→</span><span>Set <b>{_e(feature)}</b> from {was} '
+            f'<span class="km-faint">→</span> {becomes}{tail}</span></div>'
         )
     before, after = _float(cf.get("output_before")), _float(cf.get("output_after"))
     if before is not None and after is not None:
@@ -2347,7 +2386,8 @@ def _prediction(data: Mapping[str, Any]) -> str:
         )
     inputs = _map(data.get("input"))
     if inputs:
-        out.append(_details("Input", _kv_table((k, _e(_input_text(v))) for k, v in inputs.items()), open_=len(inputs) <= 12, note=f"{len(inputs)} features"))
+        masked = _masked(data)
+        out.append(_details("Input", _kv_table((k, _input_cell(k, v, masked)) for k, v in inputs.items()), open_=len(inputs) <= 12, note=f"{len(inputs)} features"))
     out.append(_raw_json("JSON", data, note="arrays elided; to_json() has everything"))
     out.append(_foot(f"Logged as <span class=km-mono>{_e(data.get('id') or '—')}</span>", ""))
     return "".join(out)
@@ -2517,8 +2557,10 @@ def _page_table(kind: str, items: Sequence[Mapping[str, Any]]) -> str:
         rows = []
         for p in items:
             main, sub = output_parts(p.get("output"))
-            inputs = _map(p.get("input"))
-            summary = "  ".join(f"{k}={_input_text(v)}" for k, v in list(inputs.items())[:6])
+            inputs, masked = _map(p.get("input")), _masked(p)
+            summary = "  ".join(
+                f"{k}={'hidden' if str(k) in masked else _input_text(v)}" for k, v in list(inputs.items())[:6]
+            )
             rows.append(
                 [
                     _e(p.get("id") or ""),

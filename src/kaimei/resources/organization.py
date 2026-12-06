@@ -25,13 +25,27 @@ class Organization(Resource):
     def overview(self):
         return self._get("/v1/organization/overview")
 
-    def delete(self, *, confirm: str):
-        """Delete a team and everything in it. ``confirm`` is its slug. Owners only, and it cannot be undone.
+    def delete(
+        self,
+        *,
+        confirm: str,
+        password: Optional[str] = None,
+        code: Optional[str] = None,
+        recovery_code: Optional[str] = None,
+    ):
+        """Delete a team and everything in it. ``confirm`` is its slug. Owners only, signed in.
+
+        From Kaimei API 1.14.0 the owner confirms with their ``password``, and a ``code`` from the authenticator
+        app (or a ``recovery_code``) when two-factor sign-in is on; an account that signs in only through Google or
+        GitHub must have signed in within the last few minutes instead. The team is gone at once for everyone, and
+        ``organizations.restore`` brings it back for 30 days (``organizations.deleted()`` lists them); then its
+        projects, models, records and keys are deleted. Before 1.14.0 it could not be undone.
 
         The client's session still names the deleted team afterwards: call ``auth.switch("personal")`` before
         anything else.
         """
-        return self._delete(f"/v1/organization?confirm={quote(confirm, safe='')}")
+        body = compact({"confirm": confirm, "password": password, "code": code, "recovery_code": recovery_code})
+        return self._delete(f"/v1/organization?confirm={quote(confirm, safe='')}", body)
 
     # --- members ---
 

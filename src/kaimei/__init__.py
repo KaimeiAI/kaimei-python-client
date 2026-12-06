@@ -32,6 +32,7 @@ from .errors import (
     RateLimitError,
 )
 from .logger import BackgroundLogger
+from .resources.audit_log import verify_stream_signature
 from .structure import Extraction, StructureError, estimator_to_spec, extract_structure
 
 __all__ = [
@@ -55,5 +56,6 @@ __all__ = [
     "StructureError",
     "estimator_to_spec",
     "threshold_for",
+    "verify_stream_signature",
     "__version__",
 ]

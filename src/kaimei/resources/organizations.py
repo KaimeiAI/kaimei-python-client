@@ -38,6 +38,17 @@ class Organizations(Resource):
         working in any organization. Returns that organization's setting. Needs Kaimei API 1.2.0 or newer."""
         return self._post("/v1/organizations/join-domain/confirm", {"token": token})
 
+    def deleted(self) -> Page:
+        """Organizations you own that were deleted and can still be restored, each with ``deleted_at`` and
+        ``purge_after``, the time it is deleted for good (Kaimei API 1.14.0)."""
+        return self._page("/v1/organizations/deleted")
+
+    def restore(self, organization_id: str) -> APIObject:
+        """Bring back an organization you deleted, within 30 days, with everything in it as it was (Kaimei API
+        1.14.0). A subscription cancelled when it was deleted stays cancelled. Returns the organization; call
+        ``auth.switch`` to work in it."""
+        return self._post(f"/v1/organizations/{quote(organization_id, safe='')}/restore")
+
 
 class Invitations(Resource):
     """Invitations sent to the signed-in account. Sending them is ``organization.invite``."""

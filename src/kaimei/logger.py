@@ -118,9 +118,12 @@ class BackgroundLogger:
         metadata: Optional[Mapping[str, Any]] = None,
         actual: Any = None,
         timestamp: Optional[datetime] = None,
+        subject: Optional[str] = None,
     ) -> Optional[str]:
         """Queue one prediction. Returns its id (made here unless given, so outcomes can be logged against it
-        later), or ``None`` when it was sampled out or dropped. Never raises and never waits."""
+        later), or ``None`` when it was sampled out or dropped. Never raises and never waits.
+
+        ``subject`` is who the decision was about, as in ``predictions.create`` (Kaimei API 1.14.0)."""
         try:
             if self._closing.is_set():
                 self._count("dropped")
@@ -143,6 +146,8 @@ class BackgroundLogger:
                 item["latency_ms"] = latency_ms
             if actual is not None:
                 item["actual"] = actual
+            if subject is not None:
+                item["subject"] = subject
             with self._lock:
                 try:
                     self._queue.put_nowait(item)

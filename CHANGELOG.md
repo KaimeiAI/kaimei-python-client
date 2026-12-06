@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.23.0 — 2026-12-07
+
+For Kaimei API 1.14.0, which adds personal-data controls, undoable deletion and a sealed audit log. Against an older
+API every call works as it did; the new ones answer 404 there (`auth.delete_account` 405).
+
+### Added
+
+- **Subjects.** `predictions.create(..., subject=...)`, an item's `subject` in `predictions.create_batch`, and
+  `client.logger(model).log(..., subject=...)` say who a decision was about (a customer or applicant id of yours).
+  Only a keyed hash is stored and it is never returned. `client.subjects.lookup(subject)` lists the decisions logged about them, and
+  `client.subjects.erase(subject)` deletes those decisions with their explanations and what was recorded as decided.
+  The subject travels in the request body, never the address. An older API ignores `subject`.
+- **Your own data.** `auth.export()` returns your account, workspaces, sessions and personal workspace as one JSON
+  document (`auth.export(path)` writes it to a file instead). `auth.delete_account(password=..., code=...)` deletes
+  your account, and `auth.restore_account(email=..., password=...)` brings it back within 30 days.
+- **Undoing an organization's deletion.** `organizations.deleted()` lists the organizations you deleted and can still
+  restore, and `organizations.restore(organization_id)` brings one back within 30 days.
+- **The audit log's chain and stream.** `audit_log.verify()` checks the hash chain every entry is sealed into.
+  `audit_log.set_stream(url)` sends every entry to an HTTPS address of yours (Enterprise), with a signing `secret`
+  shown once; `stream()`, `test_stream()` and `delete_stream()` read, try and stop it.
+  `kaimei.verify_stream_signature(secret, header, body)` checks a delivery's `X-Kaimei-Signature` in constant time
+  and refuses one signed more than five minutes from now.
+
+### Changed
+
+- `organization.delete(confirm=...)` takes `password`, and `code` or `recovery_code` when two-factor sign-in is on,
+  which API 1.14.0 asks for. They are sent in a JSON body with `confirm`, which still goes in the query as well. A
+  deleted organization can be restored for 30 days.
+- Notebook cards show an input the API hid from you (named in `masked_inputs`: an input marked sensitive, which
+  viewers and limited API keys without `sensitive-inputs:read` don't see) as "hidden", not as empty or missing.
+- API 1.14.0 has new scopes for `api_keys.create(scopes=[...])`: `agents:read`/`agents:write`,
+  `subjects:read`/`subjects:write` and `sensitive-inputs:read`. A limited key made from then on needs
+  `agents:write` to run a model's agent; `models:write` no longer covers it.
+
 ## 0.21.0 — 2026-12-06
 
 For Kaimei API 1.12.0, whose lists, totals and histories stay fast at hundreds of millions of predictions.

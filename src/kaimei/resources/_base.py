@@ -42,8 +42,8 @@ class Resource:
     def _put(self, path: str, body: Optional[Mapping[str, Any]] = None) -> Any:
         return wrap(self._client._request("PUT", path, json_body=body))
 
-    def _delete(self, path: str) -> Any:
-        return wrap(self._client._request("DELETE", path))
+    def _delete(self, path: str, body: Optional[Mapping[str, Any]] = None) -> Any:
+        return wrap(self._client._request("DELETE", path, json_body=body))
 
     def _page(self, path: str, params: Optional[Mapping[str, Any]] = None) -> Page:
         params = dict(params or {})
