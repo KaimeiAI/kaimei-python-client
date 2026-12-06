@@ -2861,6 +2861,15 @@ def _torch_to_spec(
         restore_modes(modes)
 
 
+def _torch_zeros(module: Any, torch: Any, *shape: int) -> Any:
+    """An all-zero example for ``module``, made on the device and in the float type it computes in, so a model on a
+    GPU (a checkpoint taken mid-training) or in half precision is read as it runs."""
+    from . import graphs
+
+    device, floats = graphs._placement(module, torch)
+    return torch.zeros(*shape, device=device, dtype=floats)
+
+
 def _read_torch_module(
     estimator: Any,
     names: List[str],
@@ -2885,7 +2894,7 @@ def _read_torch_module(
         raise StructureError("Torch module has no leaf layers.", code="unsupported_estimator")
     example = None
     if names:
-        example = torch.zeros(1, len(names))
+        example = _torch_zeros(estimator, torch, 1, len(names))
     seen: List[str] = []
     outputs: Dict[str, Optional[List[int]]] = {}
     handles = []
@@ -2980,7 +2989,7 @@ def _torch_image_spec(
     channels, height, width = image
     name = names[0] if names else "image"
     estimator = getattr(estimator, "eval", lambda: estimator)()
-    example = torch.zeros(1, channels, height, width)
+    example = _torch_zeros(estimator, torch, 1, channels, height, width)
     layers: List[Dict[str, Any]] = [
         {"id": "input", "type": "input", "names": [name], "shape": [height, width, channels], "label": "Image"}
     ]
@@ -3032,7 +3041,7 @@ def _torch_traced_tabular(
         return None
     module = getattr(estimator, "eval", lambda: estimator)()
     try:
-        body, approximate, final_shape = _torch_fx_layers(module, torch.zeros(2, len(names)), "input", torch)
+        body, approximate, final_shape = _torch_fx_layers(module, _torch_zeros(module, torch, 2, len(names)), "input", torch)
     except (_Untraceable, StructureError):
         return None
     if not body:

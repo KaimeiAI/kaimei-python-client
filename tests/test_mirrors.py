@@ -1,4 +1,5 @@
-"""Three modules are byte-for-byte copies of the API's: the ONNX reader, the ONNX importer and the tokenizers.
+"""Four modules are byte-for-byte copies of the API's: the ONNX reader, the ONNX importer, the tokenizers and the
+training health detectors.
 
 The API runs what the importer writes and tokenizes with the same code the client checked a tokenizer against,
 so the copies must not drift. This repository cannot see the API's files; what it can check is that the copies
@@ -21,6 +22,7 @@ MIRRORED = {
     "onnx_reader.py": "kaimei_api/engine/structure/nd/onnx_reader.py",
     "onnx_graph.py": "kaimei_api/engine/structure/nd/onnx_graph.py",
     "tokenizers.py": None,
+    "train/health/_detectors.py": "kaimei_api/services/training/health/detectors.py",
 }
 
 
@@ -77,3 +79,13 @@ def test_the_onnx_copies_offer_what_the_client_calls():
         "feature_names", "task", "labels", "inputs", "input_shapes", "samples", "output", "framework", "name",
         "check", "base_dir", "reference",
     }
+
+
+def test_the_detectors_copy_offers_what_the_client_calls():
+    detectors = importlib.import_module("kaimei.train.health._detectors")
+    assert detectors.CLIENT_DETECTORS == ("non_finite", "divergence", "loss_spike", "exploding_gradients", "loss_scale_collapse")
+    for name in ("RunData", "RunMeta", "Series", "Finding", "Report", "evaluate", "DETECTORS"):
+        assert hasattr(detectors, name), name
+    data = detectors.RunData(scalars={"train/loss": detectors.Series("train/loss", step=[0, 1], value=[1.0, float("nan")])})
+    report = detectors.evaluate(data, "normal", detectors=detectors.CLIENT_DETECTORS, overrides=None)
+    assert [f.as_dict()["detector"] for f in report.findings] == ["non_finite"]
