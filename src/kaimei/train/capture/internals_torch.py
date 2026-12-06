@@ -982,7 +982,8 @@ class TorchEngine:
         if self.level < 2:
             return
         torch = _torch()
-        for name, module in self._modules:
+        # Activations, attention and batch norm are rank 0's own records: a rank that records nothing skips them.
+        for name, module in self._modules if self.emits else []:
             try:
                 if isinstance(module, torch.nn.MultiheadAttention):
                     self._hooks.append(module.register_forward_pre_hook(self._mha_hook(name), with_kwargs=True))
@@ -995,8 +996,9 @@ class TorchEngine:
             except Exception:  # noqa: BLE001
                 continue
         if self.level >= 3:
-            if self._example_losses:
+            if self._example_losses and self.emits:
                 self._patch_losses()
+            # Micro-batch gradient norms: every rank's, for the noise scale (sharded, they go into the all-reduce).
             for i, p in enumerate(self.params):
                 if p.requires_grad:
                     self._hooks.append(p.register_hook(self._grad_hook(i)))
