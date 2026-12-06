@@ -2241,9 +2241,10 @@ def _attention_collapse(ctx: _Context) -> Optional[List[Finding]]:
 
 
 def _argmax(values: Sequence[Any]) -> int:
-    best = 0
-    for index in range(1, len(values)):
-        if values[index] > values[best]:
+    """The place of the largest finite value: the class predicted. -1 when none is finite (no prediction)."""
+    best = -1
+    for index, value in enumerate(values):
+        if _finite(value) and (best < 0 or value > values[best]):
             best = index
     return best
 
@@ -2272,7 +2273,11 @@ def _prediction_collapse(ctx: _Context) -> Optional[List[Finding]]:
     notes: List[Tuple[str, float]] = []
     for probe in probes:
         if _classified(probe):
-            picks = [_argmax(row) for row in probe.predictions]
+            picks = [pick for pick in (_argmax(row) for row in probe.predictions) if pick >= 0]
+            if not picks:
+                flags.append(False)
+                notes.append(("class", math.nan))
+                continue
             counts: Dict[int, int] = {}
             for pick in picks:
                 counts[pick] = counts.get(pick, 0) + 1
@@ -2326,6 +2331,102 @@ def _std(values: Sequence[float]) -> float:
 
 
 def _overconfidence(ctx: _Context) -> Optional[List[Finding]]:
+    """From validation series (loss, accuracy, calibration error), or else from probe evaluations."""
+    found: List[Finding] = []
+    ran = False
+    for branch in (_overconfident_series, _overconfident_probes):
+        result = branch(ctx)
+        if result is None:
+            continue
+        ran = True
+        if not found:
+            found = result
+    return found if ran else None
+
+
+def _calibration(probe: ProbeEval) -> Optional[Tuple[float, float, float, float]]:
+    """``(mean loss of the true class, accuracy, expected calibration error over ten bins, mean confidence minus
+    accuracy)`` of a classification probe evaluation, over its examples with finite probabilities; ``None`` with fewer
+    than ten of them. The last is above zero when the model is overconfident."""
+    loss = 0.0
+    right = 0.0
+    sure = 0.0
+    used = 0
+    bins = [[0.0, 0.0] for _ in range(10)]  # each bin: confidence summed, correct answers summed
+    for row, label in zip(probe.predictions, probe.labels):
+        if not isinstance(row, (list, tuple)) or not row or not all(_finite(p) for p in row):
+            continue
+        index = _label_index(label, len(row))
+        pick = _argmax(row)
+        if index is None or pick < 0:
+            continue
+        confidence = min(1.0, max(0.0, float(row[pick])))
+        hit = 1.0 if pick == index else 0.0
+        loss -= math.log(max(float(row[index]), 1e-12))
+        right += hit
+        sure += confidence
+        used += 1
+        place = min(9, int(confidence * 10))
+        bins[place][0] += confidence
+        bins[place][1] += hit
+    if used < 10:
+        return None
+    error = sum(abs(conf - hits) for conf, hits in bins) / used
+    return loss / used, right / used, error, (sure - right) / used
+
+
+def _overconfident_probes(ctx: _Context) -> Optional[List[Finding]]:
+    probes = [probe for probe in ctx.data.probes if _classified(probe) and probe.labels]
+    if not probes:
+        return None
+    rows: List[Tuple[int, float, float, float, float]] = []
+    for probe in probes:
+        measured = _calibration(probe)
+        if measured is not None:
+            rows.append((int(probe.step), measured[0], measured[1], measured[2], measured[3]))
+    if len(rows) < 4:
+        return []
+    steps = [row[0] for row in rows]
+    loss = [row[1] for row in rows]
+    accuracy = [row[2] for row in rows]
+    error = [row[3] for row in rows]
+    gap = [row[4] for row in rows]
+    rising, hold, lows, _smooth = _rising_since_low(ctx, steps, loss, ctx.t("overconfidence", "rise"))
+    # The loss of the true class rises while accuracy holds, and confidence runs further ahead of accuracy.
+    flags = [
+        rising[index]
+        and accuracy[index] >= accuracy[lows[index]] - 0.005
+        and gap[index] > max(0.02, gap[lows[index]] + 0.005)
+        for index in range(len(rows))
+    ]
+    episodes = _episodes(flags, [a and b for a, b in zip(hold, flags)], 2, 2)
+    if not episodes:
+        return []
+    lo, hi, active = _ends(steps, episodes[-1])
+    at = len(rows) - 1 if active else episodes[-1][1]
+    low = lows[at]
+    summary = (
+        f"On the probe examples, the mean loss of the true class rose from {_fmt(loss[low])} at step "
+        f"{_steps(steps[low])} to {_fmt(loss[at])} at step {_steps(steps[at])} while accuracy held at "
+        f"{_pct(accuracy[at])}; confidence now runs {_pct(gap[at])} ahead of it, and the calibration error grew from "
+        f"{_pct(error[low])} to {_pct(error[at])}: the model grows more confident in its mistakes."
+    )
+    evidence = {
+        "series": [],
+        "values": {
+            "probe_loss": _wire(loss[at]),
+            "probe_accuracy": _wire(accuracy[at]),
+            "probe_ece": _wire(error[at]),
+            "probe_overconfidence": _wire(gap[at]),
+        },
+        "probe_step": steps[at],
+    }
+    return [
+        _finding(ctx, "overconfidence", "The model is growing overconfident", summary, lo, hi, evidence, active=active)
+    ]
+
+
+def _overconfident_series(ctx: _Context) -> Optional[List[Finding]]:
     val = ctx.curve(ctx.val_key)
     accuracy_key = next(
         (key for key in ctx.keys if _is_val(key) and key.lower().split("/")[-1] in ("acc", "accuracy", "top1")), None
@@ -2459,7 +2560,12 @@ def _mislabeled_examples(ctx: _Context) -> Optional[List[Finding]]:
         never = all(_argmax(probe.predictions[example]) != label for probe in probes)
         if not never:
             continue
-        sure = _mean([max(p for i, p in enumerate(probe.predictions[example]) if i != label) for probe in late])
+        sure = _mean(
+            [
+                max((p for i, p in enumerate(probe.predictions[example]) if i != label and _finite(p)), default=0.0)
+                for probe in late
+            ]
+        )
         if sure >= confidence:
             ids = probes[-1].ids
             suspects.append(ids[example] if ids and example < len(ids) else example)
