@@ -32,9 +32,44 @@ NATIVE_READERS_ONLY = {
 
 
 @pytest.fixture(autouse=True)
+def _no_stored_credentials(monkeypatch, tmp_path_factory):
+    """Keys stored by `kaimei login` (on this machine, or by another test) and journal folders stay out of each
+    test: every test gets empty ones of its own."""
+    monkeypatch.setenv("KAIMEI_CONFIG_DIR", str(tmp_path_factory.mktemp("kaimei-config")))
+    monkeypatch.setenv("KAIMEI_DIR", str(tmp_path_factory.mktemp("kaimei-runs")))
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _native_readers_only(request, monkeypatch):
     if request.module.__name__.rsplit(".", 1)[-1] in NATIVE_READERS_ONLY:
         from kaimei import graphs
 
         monkeypatch.setattr(graphs, "via_onnx", lambda *args, **kwargs: None)
     yield
+
+
+@pytest.fixture
+def fake():
+    """An in-process Kaimei answering the training routes (see ``_train_fake``)."""
+    from _train_fake import FakeKaimei
+
+    return FakeKaimei()
+
+
+@pytest.fixture(autouse=True)
+def _training_state(request):
+    """A training test starts with no run open and no framework hooked, and leaves none behind."""
+    yield
+    if not request.module.__name__.rsplit(".", 1)[-1].startswith("test_train"):
+        return
+    from kaimei.train import adapters, uploader
+    from kaimei.train import run as run_module
+
+    for open_run in list(run_module._open_runs):
+        open_run.finish(wait=False, timeout=1.0)
+    adapters.autolog(disable=True)
+    uploader.UPLOADS.wait_all(stall=3.0)
+    for pending in uploader.UPLOADS.pending():
+        uploader.UPLOADS.remove(pending)
+    run_module._set_current(None)

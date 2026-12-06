@@ -28,6 +28,7 @@ from .resources.predictions import Predictions
 from .resources.projects import Projects
 from .resources.reason_tables import ReasonTables
 from .resources.retention import Retention
+from .resources.runs import Runs
 
 if TYPE_CHECKING:
     from .logger import BackgroundLogger
@@ -51,7 +52,8 @@ class Kaimei:
         print(explanation.top_features)
 
     Credentials are read from ``KAIMEI_API_KEY`` (and optionally
-    ``KAIMEI_BASE_URL``) when not passed explicitly.
+    ``KAIMEI_BASE_URL``) when not passed explicitly, and failing those from what
+    ``kaimei login`` stored.
     """
 
     def __init__(
@@ -66,7 +68,14 @@ class Kaimei:
         max_retry_wait: float = MAX_RETRY_WAIT,
     ) -> None:
         key = api_key if api_key is not None else os.environ.get("KAIMEI_API_KEY")
-        url = (base_url or os.environ.get("KAIMEI_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
+        saved: Mapping[str, Any] = {}
+        if key is None:
+            # What `kaimei login` stored, when neither the call nor the environment gives a key.
+            from ._credentials import stored
+
+            saved = stored()
+            key = saved.get("api_key") or None
+        url = (base_url or os.environ.get("KAIMEI_BASE_URL") or saved.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
         self._transport = Transport(
             api_key=key,
             base_url=url,
@@ -92,6 +101,7 @@ class Kaimei:
         self.organization = Organization(self)
         self.organizations = Organizations(self)
         self.invitations = Invitations(self)
+        self.runs = Runs(self)
 
     @property
     def base_url(self) -> str:

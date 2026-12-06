@@ -1,0 +1,346 @@
+"""Small helpers shared by the training client: ids, times, JSON on disk, file locks, goals."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import secrets
+import socket
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Optional, Set, Union
+
+log = logging.getLogger("kaimei")
+
+#: Where the dashboard lives; ``KAIMEI_DASHBOARD_URL`` points the printed run links elsewhere.
+DASHBOARD_URL = "https://dashboard.kaimei.ai"
+#: The journal root when neither ``dir=`` nor ``KAIMEI_DIR`` says otherwise.
+DEFAULT_DIR = "kaimei-runs"
+
+RUN_ID_RE = re.compile(r"^run_[a-z0-9]{8,64}$")
+RUN_STATUSES = ("running", "finished", "failed", "crashed", "stopped")
+SYNC_MODES = ("live", "after", "offline")
+DETAIL_LEVELS = ("metrics", "standard", "full", "max")
+EVENT_KINDS = (
+    "epoch",
+    "eval",
+    "checkpoint",
+    "lr_change",
+    "resume",
+    "exception",
+    "note",
+    "auto_stop",
+    "stop_requested",
+    "governor",
+    "sync",
+    "custom",
+)
+SEVERITIES = ("critical", "high", "medium", "low", "info")
+GOALS = ("min", "max", "none")
+
+_MIN_WORDS = ("loss", "error", "perplexity", "mse", "mae", "rmse")
+_MAX_WORDS = ("acc", "auc", "f1", "precision", "recall", "reward", "return", "r2", "map", "bleu", "rouge")
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def iso(ms: Optional[float] = None) -> str:
+    """An ISO-8601 time with its zone (UTC), now or at ``ms`` epoch milliseconds."""
+    moment = datetime.now(timezone.utc) if ms is None else datetime.fromtimestamp(ms / 1000.0, timezone.utc)
+    return moment.isoformat()
+
+
+def new_run_id() -> str:
+    return "run_" + secrets.token_hex(10)
+
+
+def new_writer_id() -> str:
+    return "wr_" + secrets.token_hex(8)
+
+
+def default_goal(key: str) -> str:
+    """The contract's default goal for a series key: losses and errors fall, scores rise, the rest is ``none``."""
+    low = key.lower()
+    if any(word in low for word in _MIN_WORDS):
+        return "min"
+    if any(word in low for word in _MAX_WORDS):
+        return "max"
+    return "none"
+
+
+def wire_float(value: float) -> Any:
+    """A float as the wire carries it: non-finite numbers travel as the strings ``"NaN"``, ``"Infinity"``,
+    ``"-Infinity"``."""
+    if value != value:
+        return "NaN"
+    if value == math.inf:
+        return "Infinity"
+    if value == -math.inf:
+        return "-Infinity"
+    return value
+
+
+def from_wire(value: Any) -> Any:
+    if value == "NaN":
+        return math.nan
+    if value == "Infinity":
+        return math.inf
+    if value == "-Infinity":
+        return -math.inf
+    return value
+
+
+def json_safe(value: Any, _depth: int = 0) -> Any:
+    """``value`` as plain JSON: NumPy and tensor scalars become numbers, tuples lists, non-finite floats the wire's
+    strings, anything else its ``str``. Never raises."""
+    try:
+        if _depth > 32:
+            return str(value)
+        if value is None or isinstance(value, (bool, str)):
+            return value
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float):
+            return wire_float(value)
+        if isinstance(value, dict) or (hasattr(value, "items") and hasattr(value, "keys")):
+            return {str(k): json_safe(v, _depth + 1) for k, v in value.items()}
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return [json_safe(v, _depth + 1) for v in value]
+        if isinstance(value, Path):
+            return str(value)
+        if isinstance(value, bytes):
+            return f"<{len(value)} bytes>"
+        kind = type(value).__module__.split(".", 1)[0]
+        if kind in ("numpy", "torch", "jax", "jaxlib", "tensorflow") and hasattr(value, "tolist"):
+            count = value.numel() if kind == "torch" else getattr(value, "size", 1)
+            if isinstance(count, int) and count <= 64:
+                return json_safe(value.tolist(), _depth + 1)
+            return f"<{type(value).__name__} of {count} values>"
+        if hasattr(value, "__dict__") and type(value).__name__ == "Namespace":
+            return json_safe(vars(value), _depth + 1)
+        return str(value)
+    except Exception:  # noqa: BLE001 - metadata is best effort
+        return "<unreadable>"
+
+
+def dumps(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def atomic_write_json(path: Path, value: Any) -> None:
+    """Write JSON so a reader sees the old file or the new one, never half of one."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
+    data = json.dumps(value, indent=1, ensure_ascii=False, default=str)
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(data)
+        handle.flush()
+        try:
+            os.fsync(handle.fileno())
+        except OSError:
+            pass
+    for attempt in range(40):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            # Windows refuses to replace a file another process has open for a moment.
+            time.sleep(0.005 * (attempt + 1))
+    os.replace(tmp, path)
+
+
+def read_json(path: Path) -> Any:
+    for attempt in range(5):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                return json.load(handle)
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            time.sleep(0.01 * (attempt + 1))
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def journal_root(directory: Union[str, "os.PathLike[str]", None] = None) -> Path:
+    """``dir=``, else ``KAIMEI_DIR``, else ``./kaimei-runs``."""
+    chosen = directory if directory is not None else os.environ.get("KAIMEI_DIR") or DEFAULT_DIR
+    return Path(chosen).expanduser()
+
+
+def dashboard_url() -> str:
+    return os.environ.get("KAIMEI_DASHBOARD_URL", DASHBOARD_URL).rstrip("/")
+
+
+def run_url(run_id: str) -> str:
+    return f"{dashboard_url()}/training/{run_id}"
+
+
+class FileLock:
+    """A lock held by keeping a file fresh. The holder touches it every few seconds; one nobody touched for
+    ``stale`` seconds (its process was killed) is free to take. Works across processes on every OS without
+    asking whether a process id is alive (on Windows, ``os.kill(pid, 0)`` would terminate it)."""
+
+    def __init__(self, path: Path, stale: float = 60.0) -> None:
+        self.path = path
+        self.stale = stale
+        self.token = uuid.uuid4().hex
+        self.held = False
+
+    def acquire(self) -> bool:
+        body = dumps({"token": self.token, "pid": os.getpid(), "host": socket.gethostname(), "t": now_ms()})
+        for _ in range(3):
+            try:
+                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
+                if not self.is_stale():
+                    return False
+                aside = self.path.with_name(f"{self.path.name}.{self.token}.stale")
+                try:
+                    os.replace(self.path, aside)
+                    os.remove(aside)
+                except OSError:
+                    return False
+                continue
+            except OSError:
+                return False
+            try:
+                os.write(fd, body.encode("utf-8"))
+            finally:
+                os.close(fd)
+            self.held = True
+            return True
+        return False
+
+    def is_stale(self) -> bool:
+        return not lock_is_fresh(self.path, self.stale)
+
+    def owned(self) -> bool:
+        info = read_json(self.path)
+        return isinstance(info, dict) and info.get("token") == self.token
+
+    def refresh(self) -> None:
+        if self.held:
+            try:
+                os.utime(self.path, None)
+            except OSError:
+                pass
+
+    def release(self) -> None:
+        if not self.held:
+            return
+        self.held = False
+        try:
+            if self.owned():
+                os.remove(self.path)
+        except OSError:
+            pass
+
+    def holder(self) -> Optional[Dict[str, Any]]:
+        info = read_json(self.path)
+        return info if isinstance(info, dict) else None
+
+
+def lock_is_fresh(path: Path, stale: float = 60.0) -> bool:
+    """Whether some process holds the lock at ``path``: it exists, was touched within ``stale`` seconds, and the
+    process it names (on this machine) is not known to be gone."""
+    try:
+        if time.time() - os.path.getmtime(path) > stale:
+            return False
+    except OSError:
+        return False
+    info = read_json(path)
+    if isinstance(info, dict) and info.get("host") == socket.gethostname():
+        pid = info.get("pid")
+        if isinstance(pid, int) and pid != os.getpid() and _pid_alive(pid) is False:
+            return False
+    return True
+
+
+def _pid_alive(pid: int) -> Optional[bool]:
+    """Whether a process id is running, or None when this platform can't tell safely (Windows without psutil:
+    there ``os.kill(pid, 0)`` would terminate the process)."""
+    try:
+        import psutil
+
+        return bool(psutil.pid_exists(pid))
+    except ImportError:
+        pass
+    if os.name == "posix":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return None
+        return True
+    return None
+
+
+class Once:
+    """Say a thing once per key (a warning repeated every batch would drown the training's own output)."""
+
+    def __init__(self) -> None:
+        self._said: Set[str] = set()
+        self._lock = threading.Lock()
+
+    def __call__(self, key: str) -> bool:
+        with self._lock:
+            if key in self._said:
+                return False
+            self._said.add(key)
+            return True
+
+    def forget(self, key: str) -> None:
+        with self._lock:
+            self._said.discard(key)
+
+
+WARNED = Once()
+
+
+def warn_once(key: str, message: str, *args: Any, **kwargs: Any) -> None:
+    if WARNED(key):
+        log.warning(message, *args, **kwargs)
+
+
+__all__ = [
+    "DASHBOARD_URL",
+    "DEFAULT_DIR",
+    "DETAIL_LEVELS",
+    "EVENT_KINDS",
+    "FileLock",
+    "GOALS",
+    "Once",
+    "RUN_ID_RE",
+    "RUN_STATUSES",
+    "SEVERITIES",
+    "SYNC_MODES",
+    "atomic_write_json",
+    "dashboard_url",
+    "default_goal",
+    "dumps",
+    "from_wire",
+    "iso",
+    "journal_root",
+    "json_safe",
+    "lock_is_fresh",
+    "log",
+    "new_run_id",
+    "new_writer_id",
+    "now_ms",
+    "read_json",
+    "run_url",
+    "warn_once",
+    "wire_float",
+]

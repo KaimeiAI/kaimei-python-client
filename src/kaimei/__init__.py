@@ -15,6 +15,8 @@ Then::
     )
 """
 
+from typing import TYPE_CHECKING, Any
+
 from . import display
 from ._objects import APIObject, Page
 from .client import Kaimei, __version__
@@ -34,7 +36,39 @@ from .errors import (
 from .logger import BackgroundLogger
 from .structure import Extraction, StructureError, estimator_to_spec, extract_structure
 
+if TYPE_CHECKING:
+    from typing import Optional
+
+    from .train import Image, Run, Table, Text, autolog, finish, init, log
+
+    #: The current training run (``kaimei.init`` makes one), or None.
+    run: Optional[Run]
+
+#: Training monitoring (``kaimei.init``, ``kaimei.log``, …) loads on first use, so ``import kaimei`` stays light.
+_TRAINING = ("init", "log", "finish", "autolog", "Run", "Image", "Text", "Table")
+
+
+def __getattr__(name: str) -> Any:
+    if name in _TRAINING:
+        from . import train
+
+        return getattr(train, name)
+    if name == "run":
+        from .train import current_run
+
+        return current_run()
+    raise AttributeError(f"module 'kaimei' has no attribute {name!r}")
+
+
 __all__ = [
+    "init",
+    "log",
+    "finish",
+    "autolog",
+    "Run",
+    "Image",
+    "Text",
+    "Table",
     "Extraction",
     "extract_structure",
     "Kaimei",
