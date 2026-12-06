@@ -121,6 +121,41 @@ def test_pytorch_amp_loss_scale(tmp_path: Path) -> None:
     assert [v for _s, v in data["train/loss"]] == pytest.approx(losses)
 
 
+def test_pytorch_amp_overflow_is_no_nonfinite_gradient(tmp_path: Path) -> None:
+    """A GradScaler's overflow (an infinite norm of the gradients it just unscaled; it skips that step) is healthy
+    mixed precision: it is no point of opt/grad_norm and no non_finite finding (found end to end: every AMP run
+    with clipping got a critical non_finite)."""
+    torch = pytest.importorskip("torch")
+    try:
+        scaler = torch.amp.GradScaler("cpu", init_scale=2.0**127)
+    except Exception:  # pragma: no cover - older torch
+        pytest.skip("no CPU GradScaler")
+    if not getattr(scaler, "_enabled", False):
+        pytest.skip("GradScaler disabled on CPU here")
+    torch.manual_seed(0)
+    run = kaimei.init(dir=tmp_path, sync="offline", **QUIET)
+    kaimei.autolog("pytorch")
+    found = []
+    run.on_finding(found.append)
+    model = torch.nn.Linear(4, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    x, y = torch.randn(16, 4) * 10, torch.randn(16, 1) * 10
+    for _ in range(8):
+        optimizer.zero_grad()
+        loss = torch.nn.functional.mse_loss(model(x), y)
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scaler.step(optimizer)
+        scaler.update()
+    run.finish()
+    data = _one(tmp_path)
+    by_key = data["by_key"]
+    assert 1.0 in {v for _s, v in by_key["opt/skipped"]}  # the scaler did overflow and skip
+    assert by_key["opt/grad_norm"] and all(v == v and abs(v) != float("inf") for _s, v in by_key["opt/grad_norm"])
+    assert not [f for f in found if getattr(f, "detector", None) == "non_finite" or (isinstance(f, dict) and f.get("detector") == "non_finite")]
+
+
 def test_autolog_hooks_frameworks_imported_later(tmp_path: Path) -> None:
     import subprocess
     import sys

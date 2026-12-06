@@ -1099,9 +1099,15 @@ class Run(Listener):
         refs = [i for i, item in enumerate(items) if item[0] == "s" and isinstance(item[4], Deferred)]
         if refs:
             values = resolve_many([items[i][4] for i in refs])
+            dropped = set()
             for i, value in zip(refs, values):
+                if value is None:  # a finite-only value that wasn't: no point
+                    dropped.add(i)
+                    continue
                 tag, key, step, moment, _ref = items[i]
                 items[i] = (tag, key, step, moment, value)
+            if dropped:
+                items = [item for i, item in enumerate(items) if i not in dropped]
         scalars: Dict[str, Tuple[List[int], List[int], List[float]]] = {}
         dists: List[Dict[str, Any]] = []
         matrices: List[Tuple[str, List[str], int, int, List[float]]] = []

@@ -23,14 +23,16 @@ Hist = Tuple[List[float], List[int]]
 
 class Deferred:
     """One number to be read later from device values: ``value`` (the one ref), ``mean`` of the refs, ``any``
-    (1 when any ref is non-zero) or ``gt`` (1 when the ref is above ``arg``)."""
+    (1 when any ref is non-zero) or ``gt`` (1 when the ref is above ``arg``). With ``finite_only``, a non-finite
+    ref makes no point at all (``None``): a mixed-precision overflow the loss scaler skips is not a NaN to report."""
 
-    __slots__ = ("refs", "how", "arg")
+    __slots__ = ("refs", "how", "arg", "finite_only")
 
-    def __init__(self, refs: Sequence[Any], how: str = "value", arg: float = 0.0) -> None:
+    def __init__(self, refs: Sequence[Any], how: str = "value", arg: float = 0.0, finite_only: bool = False) -> None:
         self.refs = list(refs)
         self.how = how
         self.arg = arg
+        self.finite_only = finite_only
 
 
 def _framework(value: Any) -> str:
@@ -142,9 +144,10 @@ def _number(ref: Any) -> float:
         return float(ref.reshape(-1)[0]) if hasattr(ref, "reshape") else math.nan
 
 
-def resolve_many(deferred: Sequence[Deferred]) -> List[float]:
-    """Each value's number. PyTorch refs are stacked per device and copied to the host in one transfer, so a
-    second of logged losses costs one device sync on this thread instead of one per value."""
+def resolve_many(deferred: Sequence[Deferred]) -> List[Optional[float]]:
+    """Each value's number (``None`` for a ``finite_only`` value that isn't finite). PyTorch refs are stacked per
+    device and copied to the host in one transfer, so a second of logged losses costs one device sync on this
+    thread instead of one per value."""
     numbers_by_ref: Dict[int, float] = {}
     torch_refs = [ref for item in deferred for ref in item.refs if _framework(ref) == "torch"]
     if torch_refs:
@@ -160,7 +163,7 @@ def resolve_many(deferred: Sequence[Deferred]) -> List[float]:
                     numbers_by_ref[id(ref)] = float(number)
         except Exception:  # noqa: BLE001 - fall back to one read each
             numbers_by_ref.clear()
-    out: List[float] = []
+    out: List[Optional[float]] = []
     for item in deferred:
         values: List[float] = []
         for ref in item.refs:
@@ -171,6 +174,9 @@ def resolve_many(deferred: Sequence[Deferred]) -> List[float]:
                 except Exception:  # noqa: BLE001
                     got = math.nan
             values.append(got)
+        if getattr(item, "finite_only", False) and not all(math.isfinite(v) for v in values):
+            out.append(None)
+            continue
         out.append(_combine(item, values))
     return out
 

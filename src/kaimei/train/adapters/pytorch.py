@@ -10,7 +10,8 @@
   is read on the training thread; the journal thread reads the values. When your code logs ``train/loss`` itself, this
   stands down. From the first backward on, the optimizer moves the step, not ``run.log``.
 - ``torch.nn.utils.clip_grad_norm_`` logs ``opt/grad_norm`` and ``opt/clipped``; ``GradScaler`` logs
-  ``opt/loss_scale`` and ``opt/skipped``.
+  ``opt/loss_scale`` and ``opt/skipped``. With a GradScaler, ``train/loss`` is the loss before scaling, and a
+  non-finite norm of gradients it has just unscaled (its overflow, a skipped step) is left out of ``opt/grad_norm``.
 - A global optimizer pre-step hook starts per-layer capture (``detail="standard"`` and up) for an optimizer no
   watched model covers, with the module that owns its parameters (see ``capture.internals_torch``).
 
@@ -156,6 +157,11 @@ def _wrap_backward(original: Any) -> Any:
 def _wrap_clip(original: Any) -> Any:
     def clip_grad_norm_(parameters: Any, max_norm: Any, *args: Any, **kwargs: Any) -> Any:
         total = original(parameters, max_norm, *args, **kwargs)
+        # Gradients a GradScaler has just unscaled: an infinite or NaN norm is its overflow, which it answers by
+        # skipping the step and lowering the scale (opt/skipped, opt/loss_scale). Healthy mixed precision does that
+        # every couple of thousand steps, so such a norm is no point of opt/grad_norm, nor a non-finite finding.
+        amp = getattr(_local, "unscaled", False)
+        _local.unscaled = False
         try:
             run = _run()
             if run is not None and hasattr(total, "detach"):
@@ -163,7 +169,10 @@ def _wrap_clip(original: Any) -> Any:
                 norm = total.detach().clone()
                 # Clipping comes before optimizer.step(): this is the update that will make the next step.
                 run._log_internal(
-                    {"opt/grad_norm": Deferred([norm]), "opt/clipped": Deferred([norm], "gt", float(max_norm))},
+                    {
+                        "opt/grad_norm": Deferred([norm], finite_only=amp),
+                        "opt/clipped": Deferred([norm], "gt", float(max_norm), finite_only=amp),
+                    },
                     step=run.step + 1,
                 )
         except Exception:  # noqa: BLE001
@@ -171,6 +180,19 @@ def _wrap_clip(original: Any) -> Any:
         return total
 
     return clip_grad_norm_
+
+
+def _wrap_scaler_unscale(original: Any) -> Any:
+    def unscale_(self: Any, optimizer: Any, *args: Any, **kwargs: Any) -> Any:
+        result = original(self, optimizer, *args, **kwargs)
+        try:
+            if getattr(self, "_enabled", False):
+                _local.unscaled = True
+        except Exception:  # noqa: BLE001
+            pass
+        return result
+
+    return unscale_
 
 
 def _wrap_scaler_scale(original: Any) -> Any:
@@ -239,6 +261,7 @@ def enable(module: str) -> None:
     _patches.wrap(torch.nn.utils, "clip_grad_norm_", _wrap_clip)
     for owner in _scalers(torch):
         _patches.wrap(owner, "scale", _wrap_scaler_scale)
+        _patches.wrap(owner, "unscale_", _wrap_scaler_unscale)
         _patches.wrap(owner, "update", _wrap_scaler_update)
         _patches.wrap(owner, "step", _wrap_scaler_step)
 
