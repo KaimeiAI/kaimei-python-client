@@ -358,7 +358,7 @@ class Run(Listener):
         self._manifest = manifest
 
         self._journal = JournalWriter(path)
-        self._health = Health()
+        self._health = Health(meta={"sync": sync, "framework": self.framework})
         self._step = _last_step(path) + 1 if self._resumed else 0
         self._driver: Optional[str] = None
         self._epoch: Any = None
@@ -995,7 +995,7 @@ class Run(Listener):
                 items, self._items = self._items, []
             if items:
                 try:
-                    records = self._pack(items, found)
+                    records = self._pack(items, found, final)
                 except Exception:  # noqa: BLE001
                     logger.warning("Kaimei: could not pack %d items of run %s.", len(items), self.id, exc_info=True)
                     records = []
@@ -1021,7 +1021,7 @@ class Run(Listener):
         if items and self._uploader is not None:
             _uploads.UPLOADS.wake()
 
-    def _pack(self, items: List[tuple], found: List[Dict[str, Any]]) -> List[bytes]:
+    def _pack(self, items: List[tuple], found: List[Dict[str, Any]], final: bool = False) -> List[bytes]:
         refs = [i for i, item in enumerate(items) if item[0] == "s" and isinstance(item[4], Deferred)]
         if refs:
             values = resolve_many([items[i][4] for i in refs])
@@ -1077,8 +1077,9 @@ class Run(Listener):
                 _merge_patch(patch, item[1])
             elif tag == "x":
                 finish = item[1]
-        if scalars:
-            checked = self._health.check(scalars)
+        if scalars or final:
+            # The health checks see the whole history kept so far; at the end, whatever is pending is checked.
+            checked = self._health.check(scalars, force=final)
             if checked:
                 lists["findings"].extend(checked)
                 found.extend(checked)

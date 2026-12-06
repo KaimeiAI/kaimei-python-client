@@ -1,19 +1,25 @@
-"""Health checks that run in the client, on every batch the journal writes.
+"""Health checks that run in the client, on the journal thread, as points arrive.
 
 The API runs all 30 detectors on every run. The five that may need to act at once also run here, so
 ``run.policy(stop_on=...)`` can stop a run with no network at all: ``non_finite`` (NaN or infinity in a loss or
 the gradient norm), ``divergence``, ``loss_spike``, ``exploding_gradients`` and ``loss_scale_collapse``. Their code
-is :mod:`kaimei.train.health._detectors`, a standard-library module meant to be a byte-for-byte copy of the API's
-(``services/training/health/detectors.py``); this module is the hook that drives it.
+is :mod:`kaimei.train.health._detectors`, a standard-library module with the interface of the API's
+``services/training/health/detectors.py`` (``RunData``, ``Series``, ``evaluate``), so a byte-for-byte copy of that
+file replaces it; this module is the hook that drives it.
 
-Each flush's scalars arrive as ``{key: (steps, times, values)}``; the findings come back in the contract's shape
-(``detector``, ``severity``, ``title``, ``summary``, ``step_lo``, ``step_hi``, ``evidence``, ``advice``,
-``layer``). The run journals them (they reach Kaimei in the next batch, with ``source`` client), calls its
+The hook keeps the history of the series those detectors read (losses, gradient norms, the loss scale and skipped
+steps; the most recent 100,000 points of each), evaluates it as new points arrive (at once for a non-finite value;
+otherwise no more often than keeps the checks under a twentieth of the journal thread's time), and returns only
+findings that are new or changed (by detector, layer and first step; a change is a new severity or the condition
+ending). The run journals them (they reach Kaimei in the next batch, with ``source`` client), calls its
 ``on_finding`` callbacks, and applies its stop policy.
 """
 
 from __future__ import annotations
 
+import math
+import time
+from array import array
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import _detectors
@@ -22,29 +28,97 @@ Scalars = Mapping[str, Tuple[Sequence[int], Sequence[int], Sequence[float]]]
 Finding = Dict[str, Any]
 
 #: Detector ids the client runs (the API's detectors 1, 2, 3, 10 and 24).
-MIRRORED: Tuple[str, ...] = tuple(_detectors.CLIENT)
+MIRRORED: Tuple[str, ...] = tuple(_detectors.CLIENT_DETECTORS)
+#: Points of each series the checks keep; past this the older half is let go.
+MAX_POINTS = 100_000
+#: Evaluations take at most this share of the time between them.
+BUDGET = 0.05
+
+_WORDS = ("loss", "perplexity", "grad_norm", "gradient_norm", "loss_scale", "skipped")
+
+
+def watched(key: str) -> bool:
+    """Whether the client's detectors read this series."""
+    low = key.lower()
+    if low.startswith(("system/", "perf/", "axis/", "dist/", "landscape/")):
+        return False
+    return any(word in low for word in _WORDS) or low.startswith("layers/nonfinite")
 
 
 class Health:
-    """The client's detectors for one run. Never raises: a detector that fails is left out from then on."""
+    """The client's detectors for one run. Never raises: detectors that keep failing are left out from then on."""
 
-    def __init__(self, detectors: Optional[Sequence[str]] = None) -> None:
-        self.monitor = _detectors.Monitor(tuple(detectors) if detectors is not None else MIRRORED)
-        self.failed = False
+    def __init__(self, detectors: Optional[Sequence[str]] = None, meta: Optional[Dict[str, Any]] = None) -> None:
+        self.detectors = tuple(detectors) if detectors is not None else MIRRORED
+        self.meta = dict(meta or {})
+        self.series: Dict[str, Tuple["array[int]", "array[float]"]] = {}
+        self.seen: Dict[Tuple[str, Optional[str], Optional[int]], Tuple[str, bool]] = {}
+        self.pending = False
+        self.urgent = False
+        self.due = 0.0
+        self.failures = 0
+        self.evaluations = 0
 
-    def check(self, scalars: Scalars) -> List[Finding]:
-        if self.failed:
+    def _keep(self, scalars: Scalars) -> None:
+        for key, (steps, _times, values) in scalars.items():
+            if not watched(key) or not steps:
+                continue
+            new_steps = array("q", [int(s) for s in steps])
+            new_values = array("d", [float(v) for v in values])
+            kept = self.series.get(key)
+            if kept is None:
+                kept = self.series[key] = (array("q"), array("d"))
+            kept[0].extend(new_steps)
+            kept[1].extend(new_values)
+            self.pending = True
+            if not self.urgent and any(not math.isfinite(v) for v in values):
+                self.urgent = True
+            if len(kept[0]) > MAX_POINTS:
+                half = len(kept[0]) // 2
+                del kept[0][:half]
+                del kept[1][:half]
+
+    def check(self, scalars: Scalars, force: bool = False) -> List[Finding]:
+        """The findings these new points make that weren't reported before. ``force`` evaluates now (a run's end)."""
+        if self.failures > 3:
             return []
-        found: List[Finding] = []
-        # Series in the order of their first point, so the run's first step is known before any check needs it.
-        ordered = sorted(scalars.items(), key=lambda item: min(item[1][0]) if item[1][0] else 0)
-        for key, (steps, times, values) in ordered:
-            try:
-                found.extend(self.monitor.feed(key, steps, times, values))
-            except Exception:  # noqa: BLE001 - a detector must never stop training
-                self.failed = True
-                return found
-        return found
+        try:
+            self._keep(scalars)
+        except Exception:  # noqa: BLE001 - a detector must never stop training
+            self.failures += 1
+            return []
+        now = time.monotonic()
+        if not self.pending or (not (self.urgent or force) and now < self.due):
+            return []
+        self.pending = self.urgent = False
+        try:
+            data = _detectors.RunData(
+                meta=_detectors.RunMeta(**{k: v for k, v in self.meta.items() if k in ("status", "sync", "framework", "config")}),
+                scalars={
+                    key: _detectors.Series(key, step=list(steps), value=list(values))
+                    for key, (steps, values) in self.series.items()
+                },
+            )
+            report = _detectors.evaluate(data, detectors=self.detectors)
+        except Exception:  # noqa: BLE001
+            self.failures += 1
+            return []
+        spent = time.monotonic() - now
+        self.due = now + spent / BUDGET
+        self.evaluations += 1
+        return self._new(report.findings)
+
+    def _new(self, findings: Sequence[Any]) -> List[Finding]:
+        out: List[Finding] = []
+        for finding in findings:
+            raw = finding.as_dict() if hasattr(finding, "as_dict") else dict(finding)
+            key = (str(raw.get("detector")), raw.get("layer"), raw.get("step_lo"))
+            signature = (str(raw.get("severity")), bool(getattr(finding, "active", True)))
+            if self.seen.get(key) == signature:
+                continue
+            self.seen[key] = signature
+            out.append(raw)
+        return out
 
 
-__all__ = ["Health", "MIRRORED"]
+__all__ = ["Health", "MAX_POINTS", "MIRRORED", "watched"]

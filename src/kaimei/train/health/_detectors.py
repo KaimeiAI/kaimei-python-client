@@ -3,13 +3,15 @@
 
 Standard library only, and nothing from the rest of the package, so the client can carry a byte-for-byte copy of
 the API's ``services/training/health/detectors.py``. Until that copy lands, this file is the client's own
-implementation of the same five, behind the same narrow interface:
+implementation of the same five, behind the API module's public interface, so the copy replaces it unchanged:
 
-    monitor = Monitor()                                  # one per run (per writer)
-    findings = monitor.feed(key, steps, times, values)   # new points of one series, in the order logged
+    data = RunData(scalars={"train/loss": Series("train/loss", step=[1, 2, 3], value=[2.3, 2.1, float("nan")])})
+    report = evaluate(data, detectors=CLIENT_DETECTORS)
+    for finding in report.findings:
+        print(finding.detector, finding.severity, finding.title, finding.as_dict())
 
-``feed`` returns the findings that are new or changed, each in the wire contract's shape (``detector``,
-``severity``, ``title``, ``summary``, ``step_lo``, ``step_hi``, ``evidence``, ``advice``, ``layer``).
+``evaluate`` reads the whole history it is given and returns every finding it makes (a :class:`Report`); the
+client's hook (:mod:`kaimei.train.health`) keeps the history, calls it as points arrive, and passes on what is new.
 
 False alarms are kept rare the way the plan says: no detector but ``non_finite`` fires in the first 200 steps of a
 run, a condition must hold for several consecutive checks, and thresholds come from each series' own robust
@@ -20,9 +22,23 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Deque, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-CLIENT = ("non_finite", "divergence", "loss_spike", "exploding_gradients", "loss_scale_collapse")
+#: Every detector id (contract section 6), in the plan's order.
+DETECTORS: Tuple[str, ...] = (
+    "non_finite", "divergence", "loss_spike", "overfitting", "generalization_gap", "not_learning", "plateau",
+    "oscillation", "lr_too_low", "exploding_gradients", "vanishing_gradients", "clipping_saturated",
+    "update_ratio_band", "frozen_parameters", "dead_units", "saturated_activations", "weight_norm_runaway",
+    "attention_collapse", "prediction_collapse", "overconfidence", "possible_leakage", "mislabeled_examples",
+    "forgetting", "loss_scale_collapse", "dataloader_bottleneck", "memory_pressure", "throughput_drop",
+    "edge_of_stability", "stalled_run", "best_stop",
+)
+#: The detectors that also run in the client, so a stop policy works offline.
+CLIENT_DETECTORS: Tuple[str, ...] = ("non_finite", "divergence", "loss_spike", "exploding_gradients", "loss_scale_collapse")
+CLIENT = CLIENT_DETECTORS
+SEVERITIES: Tuple[str, ...] = ("critical", "high", "medium", "low", "info")
+SENSITIVITIES: Tuple[str, ...] = ("low", "normal", "high")
 
 #: No detector but ``non_finite`` fires before this many steps from the run's first.
 WARMUP_STEPS = 200
@@ -30,12 +46,12 @@ WARMUP_STEPS = 200
 ADVICE = {
     "non_finite": "Lower the learning rate, clip gradients, check the inputs for NaN, and guard logs and divisions.",
     "divergence": "Lower the learning rate, add warmup, and clip gradients.",
-    "loss_spike": "Add warmup or gradient clipping, and look at the batch that made the spike.",
+    "loss_spike": "Add warmup or gradient clipping, and inspect the batch at that step.",
     "exploding_gradients": "Clip gradients, lower the learning rate, and check the normalisation layers.",
     "loss_scale_collapse": "Switch to bf16, lower the learning rate, or find the layer that overflows.",
 }
 
-Finding = Dict[str, Any]
+_Raw = Dict[str, Any]
 
 _VALIDATION = ("val/", "valid/", "validation/", "eval/", "val_", "valid_", "eval_", "test/", "test_")
 
@@ -90,7 +106,7 @@ def _finding(
     step_hi: int,
     series: Sequence[str],
     values: Mapping[str, Any],
-) -> Finding:
+) -> _Raw:
     return {
         "detector": detector,
         "severity": severity,
@@ -113,7 +129,7 @@ class _Detector:
     def watches(self, key: str) -> bool:
         raise NotImplementedError
 
-    def point(self, key: str, step: int, value: float) -> List[Finding]:
+    def point(self, key: str, step: int, value: float) -> List[_Raw]:
         raise NotImplementedError
 
 
@@ -129,7 +145,7 @@ class NonFinite(_Detector):
     def watches(self, key: str) -> bool:
         return is_loss(key) or is_grad_norm(key) or key.lower().startswith("layers/nonfinite")
 
-    def point(self, key: str, step: int, value: float) -> List[Finding]:
+    def point(self, key: str, step: int, value: float) -> List[_Raw]:
         if key in self.fired:
             return []
         bad = not math.isfinite(value) or (key.lower().startswith("layers/nonfinite") and value > 0)
@@ -186,7 +202,7 @@ class Divergence(_Detector):
     def watches(self, key: str) -> bool:
         return is_training_loss(key)
 
-    def point(self, key: str, step: int, value: float) -> List[Finding]:
+    def point(self, key: str, step: int, value: float) -> List[_Raw]:
         if not math.isfinite(value):
             return []
         s = self.state.get(key)
@@ -274,13 +290,13 @@ class LossSpike(_Detector):
     def watches(self, key: str) -> bool:
         return is_loss(key)
 
-    def point(self, key: str, step: int, value: float) -> List[Finding]:
+    def point(self, key: str, step: int, value: float) -> List[_Raw]:
         if not math.isfinite(value):
             return []
         s = self.state.get(key)
         if s is None:
             s = self.state[key] = _Spike(self.WINDOW)
-        found: List[Finding] = []
+        found: List[_Raw] = []
         if len(s.window) >= self.MIN_POINTS:
             if s.since >= self.REFRESH or s.since == 0:
                 s.median, s.mad = _median_mad(s.window)
@@ -370,13 +386,13 @@ class ExplodingGradients(_Detector):
     def watches(self, key: str) -> bool:
         return is_grad_norm(key)
 
-    def point(self, key: str, step: int, value: float) -> List[Finding]:
+    def point(self, key: str, step: int, value: float) -> List[_Raw]:
         if not math.isfinite(value):
             return []
         s = self.state.get(key)
         if s is None:
             s = self.state[key] = _Gradients(self.WINDOW, self.RECENT)
-        found: List[Finding] = []
+        found: List[_Raw] = []
         if len(s.window) >= self.MIN_POINTS:
             if s.since >= self.REFRESH or s.since == 0:
                 s.median = _median(s.window)
@@ -465,7 +481,7 @@ class LossScaleCollapse(_Detector):
         low = key.lower()
         return low.endswith("loss_scale") or low in ("opt/skipped",) or low.endswith("/skipped")
 
-    def point(self, key: str, step: int, value: float) -> List[Finding]:
+    def point(self, key: str, step: int, value: float) -> List[_Raw]:
         if not math.isfinite(value):
             return []
         if key.lower().endswith("loss_scale"):
@@ -516,7 +532,7 @@ class LossScaleCollapse(_Detector):
         return []
 
 
-DETECTORS = {
+_CLASSES = {
     "non_finite": NonFinite,
     "divergence": Divergence,
     "loss_spike": LossSpike,
@@ -529,10 +545,10 @@ class Monitor:
     """Every client detector for one run, fed one series at a time as points arrive."""
 
     def __init__(self, detectors: Sequence[str] = CLIENT, warmup: int = WARMUP_STEPS) -> None:
-        unknown = [name for name in detectors if name not in DETECTORS]
+        unknown = [name for name in detectors if name not in _CLASSES]
         if unknown:
-            raise ValueError(f"Unknown detector {', '.join(unknown)}; the client runs {', '.join(DETECTORS)}.")
-        self.detectors: List[_Detector] = [DETECTORS[name](self) for name in detectors]
+            raise ValueError(f"Unknown detector {', '.join(unknown)}; the client runs {', '.join(_CLASSES)}.")
+        self.detectors: List[_Detector] = [_CLASSES[name](self) for name in detectors]
         self.warmup = int(warmup)
         self.first_step: Optional[int] = None
         self._routes: Dict[str, List[_Detector]] = {}
@@ -542,7 +558,7 @@ class Monitor:
 
     def feed(
         self, key: str, steps: Sequence[int], times: Optional[Sequence[int]], values: Sequence[float]
-    ) -> List[Finding]:
+    ) -> List[_Raw]:
         """The findings these new points of ``key`` make, in order. ``times`` (epoch milliseconds) may be None."""
         route = self._routes.get(key)
         if route is None:
@@ -551,11 +567,130 @@ class Monitor:
             self.first_step = int(min(steps))
         if not route:
             return []
-        found: List[Finding] = []
+        found: List[_Raw] = []
         for step, value in zip(steps, values):
             for detector in route:
                 found.extend(detector.point(key, int(step), float(value)))
         return found
 
 
-__all__ = ["CLIENT", "DETECTORS", "Monitor", "WARMUP_STEPS", "is_grad_norm", "is_loss", "is_training_loss"]
+# --- the API module's interface --------------------------------------------------------------------------------------
+
+
+@dataclass
+class Series:
+    """A scalar series: raw points in step order (``value`` may hold NaN and infinities). The API's envelope fields
+    for a long series' older part are kept for its interface; the client gives raw points only."""
+
+    key: str
+    step: List[int] = field(default_factory=list)
+    value: List[float] = field(default_factory=list)
+    env_step: List[int] = field(default_factory=list)
+    env_mean: List[Optional[float]] = field(default_factory=list)
+    env_min: List[Optional[float]] = field(default_factory=list)
+    env_max: List[Optional[float]] = field(default_factory=list)
+    env_count: List[int] = field(default_factory=list)
+    env_nonfinite: List[int] = field(default_factory=list)
+    goal: Optional[str] = None
+
+
+@dataclass
+class RunMeta:
+    status: str = "running"
+    sync: str = "live"
+    framework: Optional[str] = None
+    config: Dict[str, Any] = field(default_factory=dict)
+    module_tree: Optional[Dict[str, Any]] = None
+    now_ms: Optional[int] = None
+    last_seen_ms: Optional[int] = None
+    step_seen_ms: Optional[int] = None
+    last_step: Optional[int] = None
+
+
+@dataclass
+class RunData:
+    meta: RunMeta = field(default_factory=RunMeta)
+    scalars: Dict[str, Series] = field(default_factory=dict)
+    matrices: Dict[str, Any] = field(default_factory=dict)
+    events: List[Any] = field(default_factory=list)
+    probes: List[Any] = field(default_factory=list)
+
+
+@dataclass
+class Finding:
+    detector: str
+    severity: str
+    title: str
+    summary: str
+    advice: str
+    step_lo: Optional[int]
+    step_hi: Optional[int]
+    evidence: Dict[str, Any]
+    layer: Optional[str] = None
+    #: Whether the condition still holds at the latest check.
+    active: bool = True
+
+    def as_dict(self) -> Dict[str, Any]:
+        """The finding as a records batch carries it (wire contract, section 3)."""
+        return {
+            "detector": self.detector,
+            "severity": self.severity,
+            "title": self.title,
+            "summary": self.summary,
+            "step_lo": self.step_lo,
+            "step_hi": self.step_hi,
+            "evidence": self.evidence,
+            "advice": self.advice,
+            "layer": self.layer,
+        }
+
+
+@dataclass
+class Report:
+    findings: List[Finding] = field(default_factory=list)
+    #: The detectors that had what they read and ran.
+    checked: List[str] = field(default_factory=list)
+    #: A detector that failed, and why. It never stops the others.
+    errors: Dict[str, str] = field(default_factory=dict)
+
+
+def evaluate(
+    data: RunData,
+    sensitivity: str = "normal",
+    *,
+    detectors: Optional[Iterable[str]] = None,
+    overrides: Optional[Mapping[str, str]] = None,
+) -> Report:
+    """Run the detectors (the client's five, or those of them named) over what a run recorded. ``sensitivity`` and
+    ``overrides`` are the API's; this implementation has the normal sensitivity only."""
+    wanted = [name for name in CLIENT_DETECTORS if detectors is None or name in set(detectors)]
+    report = Report()
+    monitor = Monitor(wanted)
+    ordered = sorted(data.scalars.values(), key=lambda series: min(series.step) if series.step else 0)
+    for series in ordered:
+        try:
+            found = monitor.feed(series.key, list(series.step), None, list(series.value))
+        except Exception as exc:  # noqa: BLE001 - one detector must never stop the others, or training
+            report.errors[series.key] = f"{type(exc).__name__}: {exc}"
+            continue
+        for raw in found:
+            report.findings.append(Finding(**raw))
+    for detector in monitor.detectors:
+        if any(detector.watches(key) for key in data.scalars):
+            report.checked.append(detector.id)
+    return report
+
+
+__all__ = [
+    "ADVICE",
+    "CLIENT_DETECTORS",
+    "DETECTORS",
+    "Finding",
+    "Report",
+    "RunData",
+    "RunMeta",
+    "SENSITIVITIES",
+    "SEVERITIES",
+    "Series",
+    "evaluate",
+]

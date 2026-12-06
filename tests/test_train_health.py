@@ -1,6 +1,10 @@
 """The client's health checks (non_finite, divergence, loss_spike, exploding_gradients, loss_scale_collapse) on
 synthetic streams, the stop policy with no network, on_finding for client and server findings, a checkpoint on
-stop, and each framework adapter stopping its loop when a client finding asks it to."""
+stop, and each framework adapter stopping its loop when a client finding asks it to.
+
+The detector tests use only the interface the API's detectors module has (``RunData``, ``Series``, ``evaluate``) and
+signals strong enough for any sound implementation, so they hold for the client's own module and for the API's
+byte-for-byte copy that replaces it."""
 
 from __future__ import annotations
 
@@ -15,19 +19,19 @@ import pytest
 import kaimei
 from _train_fake import wait_for
 from kaimei.train import journal as J
-from kaimei.train.health import MIRRORED, Health
-from kaimei.train.health._detectors import CLIENT, Monitor
+from kaimei.train.health import MIRRORED, Health, watched
+from kaimei.train.health._detectors import CLIENT_DETECTORS, RunData, Series, evaluate
 
 OPTIONS = dict(console=False, hardware=False, environment=False, quiet=True)
 
 
-def _feed(series: Dict[str, List[float]], start: int = 0) -> List[Dict[str, Any]]:
-    monitor = Monitor()
-    found: List[Dict[str, Any]] = []
-    for key, values in series.items():
-        steps = list(range(start, start + len(values)))
-        found.extend(monitor.feed(key, steps, None, values))
-    return found
+def _evaluate(series: Dict[str, List[float]], start: int = 0) -> List[Dict[str, Any]]:
+    data = RunData(scalars={k: Series(k, step=list(range(start, start + len(v))), value=list(v)) for k, v in series.items()})
+    return [finding.as_dict() for finding in evaluate(data, detectors=CLIENT_DETECTORS).findings]
+
+
+def _of(found: List[Dict[str, Any]], detector: str) -> List[Dict[str, Any]]:
+    return [f for f in found if f["detector"] == detector]
 
 
 def _healthy_loss(n: int, seed: int = 0) -> List[float]:
@@ -36,12 +40,14 @@ def _healthy_loss(n: int, seed: int = 0) -> List[float]:
 
 
 def test_the_client_runs_the_five_detectors_that_act_at_once() -> None:
-    assert MIRRORED == CLIENT == ("non_finite", "divergence", "loss_spike", "exploding_gradients", "loss_scale_collapse")
+    assert MIRRORED == CLIENT_DETECTORS == ("non_finite", "divergence", "loss_spike", "exploding_gradients", "loss_scale_collapse")
+    assert watched("train/loss") and watched("opt/grad_norm") and watched("opt/loss_scale") and watched("opt/skipped")
+    assert not watched("system/cpu_percent") and not watched("val/acc")
 
 
 def test_healthy_runs_raise_nothing() -> None:
     rng = random.Random(3)
-    found = _feed(
+    found = _evaluate(
         {
             "train/loss": _healthy_loss(5000),
             "val/loss": [0.9 - 0.0001 * i + rng.gauss(0, 0.01) for i in range(5000)],
@@ -54,71 +60,65 @@ def test_healthy_runs_raise_nothing() -> None:
     assert found == []
 
 
-def test_non_finite_fires_at_once_and_once_per_series() -> None:
-    found = _feed({"train/loss": [1.0, float("nan"), float("nan")], "opt/grad_norm": [1.0, float("inf")], "train/acc": [float("nan")]})
-    assert [(f["detector"], f["severity"], f["step_lo"], f["evidence"]["series"]) for f in found] == [
-        ("non_finite", "critical", 1, ["train/loss"]),
-        ("non_finite", "critical", 1, ["opt/grad_norm"]),
-    ]
-    assert found[0]["evidence"]["values"]["train/loss"] == "NaN"
-    assert found[0]["title"] == "train/loss became NaN at step 1" and found[0]["advice"]
+def test_non_finite_fires_at_once() -> None:
+    found = _evaluate({"train/loss": [1.0, float("nan"), float("nan")], "opt/grad_norm": [1.0, float("inf")], "train/acc": [float("nan")]})
+    hits = _of(found, "non_finite")
+    assert hits and all(f["severity"] == "critical" for f in hits)
+    assert min(f["step_lo"] for f in hits) == 1 and "train/loss" in [k for f in hits for k in f["evidence"]["series"]]
+    assert all(f["advice"] and f["title"] for f in hits)
+    assert not any("train/acc" in f["evidence"]["series"] for f in hits)  # not a loss: not this check's to call
 
 
 def test_divergence_after_the_warmup() -> None:
     loss = _healthy_loss(600)
     loss += [loss[-1] * (1.03 ** i) for i in range(1, 200)]
-    found = [f for f in _feed({"train/loss": loss}) if f["detector"] == "divergence"]
-    assert len(found) == 1
-    finding = found[0]
-    assert finding["severity"] == "critical" and finding["evidence"]["series"] == ["train/loss"]
-    assert 600 < finding["step_hi"] < 700 and finding["step_lo"] <= finding["step_hi"]
-    assert finding["evidence"]["values"]["ratio"] >= 3
-    # The same climb inside the first 200 steps is never called divergence; nor is a validation loss.
-    early = [0.5 * (1.05 ** i) for i in range(150)]
-    assert not [f for f in _feed({"train/loss": early}) if f["detector"] == "divergence"]
-    assert not [f for f in _feed({"val/loss": loss}) if f["detector"] == "divergence"]
+    hits = _of(_evaluate({"train/loss": loss}), "divergence")
+    assert len(hits) == 1 and hits[0]["severity"] == "critical" and hits[0]["evidence"]["series"] == ["train/loss"]
+    assert hits[0]["step_hi"] > 600 and hits[0]["step_lo"] <= hits[0]["step_hi"]
+    # The same climb inside the first 200 steps is never called divergence; nor is a validation loss alone.
+    assert not _of(_evaluate({"train/loss": [0.5 * (1.05 ** i) for i in range(150)]}), "divergence")
+    assert not _of(_evaluate({"val/loss": loss}), "divergence")
 
 
 def test_a_loss_spike_and_one_that_does_not_recover() -> None:
     rng = random.Random(1)
     base = [1.0 + rng.gauss(0, 0.01) for _ in range(500)]
     recovered = base + [5.0] + [1.0 + rng.gauss(0, 0.01) for _ in range(100)]
-    found = [f for f in _feed({"train/loss": recovered}) if f["detector"] == "loss_spike"]
-    assert [(f["severity"], f["step_lo"]) for f in found] == [("medium", 500)]
+    hits = _of(_evaluate({"train/loss": recovered}), "loss_spike")
+    assert hits and all(f["severity"] == "medium" and f["step_lo"] == 500 for f in hits)
     stuck = base + [5.0] * 40
-    found = [f for f in _feed({"train/loss": stuck}) if f["detector"] == "loss_spike"]
-    assert [(f["severity"], f["step_lo"]) for f in found] == [("medium", 500), ("high", 500)]
-    assert "not recovered" in found[1]["title"]
+    hits = _of(_evaluate({"train/loss": stuck}), "loss_spike")
+    assert any(f["severity"] == "high" and f["step_lo"] == 500 for f in hits)
     # A spike before step 200 is part of the warmup.
-    assert not [f for f in _feed({"train/loss": base[:100] + [5.0] + base[:50]}) if f["detector"] == "loss_spike"]
+    assert not _of(_evaluate({"train/loss": base[:100] + [5.0] + base[:50]}), "loss_spike")
 
 
 def test_exploding_gradients_by_size_and_by_growth() -> None:
     rng = random.Random(2)
     calm = [abs(1.0 + rng.gauss(0, 0.2)) for _ in range(400)]
-    found = [f for f in _feed({"opt/grad_norm": calm + [25.0, 30.0, 40.0, 1.0]}) if f["detector"] == "exploding_gradients"]
-    assert [(f["severity"], f["step_lo"]) for f in found] == [("high", 402)]
+    hits = _of(_evaluate({"opt/grad_norm": calm + [25.0, 30.0, 40.0, 1.0]}), "exploding_gradients")
+    assert hits and all(f["severity"] == "high" for f in hits) and 400 <= min(f["step_lo"] for f in hits) <= 403
     growing = calm + [1.0 * (1.35 ** i) for i in range(1, 40)]
-    found = [f for f in _feed({"train/grad_norm": growing}) if f["detector"] == "exploding_gradients"]
-    assert len(found) == 1 and found[0]["evidence"]["values"]["ratio"] >= 5
-    assert not [f for f in _feed({"opt/grad_norm": calm + [8.0, 1.0, 9.0]}) if f["detector"] == "exploding_gradients"]
+    assert _of(_evaluate({"train/grad_norm": growing}), "exploding_gradients")
+    assert not _of(_evaluate({"opt/grad_norm": calm + [8.0, 1.0, 9.0]}), "exploding_gradients")
 
 
 def test_loss_scale_collapse() -> None:
     scale = [65536.0 / (2 ** min(i // 20, 16)) for i in range(600)]
-    found = [f for f in _feed({"opt/loss_scale": scale}) if f["detector"] == "loss_scale_collapse"]
-    assert len(found) == 1 and found[0]["severity"] == "high" and found[0]["evidence"]["values"]["value"] == 1.0
+    hits = _of(_evaluate({"opt/loss_scale": scale}), "loss_scale_collapse")
+    assert len(hits) >= 1 and hits[0]["severity"] == "high"
     skipped = [1.0 if i % 10 == 0 else 0.0 for i in range(400)]
-    found = [f for f in _feed({"opt/skipped": skipped}) if f["detector"] == "loss_scale_collapse"]
-    assert len(found) == 1 and "skipped" in found[0]["title"]
-    assert not _feed({"opt/skipped": [1.0 if i % 50 == 0 else 0.0 for i in range(400)]})
+    assert _of(_evaluate({"opt/skipped": skipped}), "loss_scale_collapse")
+    assert not _evaluate({"opt/skipped": [1.0 if i % 50 == 0 else 0.0 for i in range(400)]})
 
 
-def test_health_never_raises_and_takes_the_flush_shape() -> None:
+def test_the_hook_reports_each_finding_once_and_never_raises() -> None:
     health = Health()
-    found = health.check({"train/loss": ([0, 1], [0, 0], [1.0, float("nan")]), "other": ([], [], [])})
-    assert [f["detector"] for f in found] == ["non_finite"]
-    assert health.check({"bad": (["x"], [0], ["y"])}) == []  # nonsense in, nothing out, no exception
+    found = health.check({"train/loss": ([0, 1], [0, 0], [1.0, float("nan")]), "system/cpu_percent": ([0], [0], [5.0])})
+    assert [f["detector"] for f in found] == ["non_finite"] and found[0]["step_lo"] == 1
+    assert health.check({"train/loss": ([2, 3], [0, 0], [float("nan"), 2.0])}, force=True) == []  # the same finding
+    assert health.check({"loss": (["x"], [0], ["y"])}) == []  # nonsense in, nothing out, no exception
+    assert list(health.series) == ["train/loss"]  # only what the detectors read is kept
 
 
 # --- the run ---------------------------------------------------------------------------------------------------------
@@ -138,20 +138,17 @@ def test_a_diverging_run_stops_itself_offline(tmp_path: Path) -> None:
     run.policy(stop_on=["divergence"])
     run.on_finding(seen.append)
     loss = _healthy_loss(600) + [0.6 * (1.03 ** i) for i in range(1, 400)]
-    stopped_at = None
     for value in loss:
         run.log({"train/loss": value})
-        if run.stop_requested:
-            stopped_at = run.step
-            break
-        if run.step > 600 and run.step % 25 == 0:
-            run._flush()  # the journal thread's flush, now: the loop is faster than its one second
-    assert stopped_at is not None and 600 < stopped_at < 800
-    assert [f.detector for f in seen] == ["divergence"]
-    assert seen[0].source == "client" and seen[0].state == "open" and seen[0].severity == "critical"
+    # The journal thread checks what arrived within its next flush (a second), with no network.
+    assert wait_for(lambda: run.stop_requested, timeout=10)
+    diverged = [f for f in seen if f.detector == "divergence"]
+    assert diverged and diverged[0].source == "client" and diverged[0].state == "open" and diverged[0].severity == "critical"
+    assert 600 < diverged[0].step_hi < 1000
     run.finish()
-    assert [f["detector"] for f in _journal_findings(run)] == ["divergence"]
-    assert [e["kind"] for e in _journal_events(run)] == ["auto_stop"]
+    assert "divergence" in [f["detector"] for f in _journal_findings(run)]
+    stops = [e for e in _journal_events(run) if e["kind"] == "auto_stop"]
+    assert len(stops) == 1 and stops[0]["payload"]["detector"] == "divergence"
 
 
 def test_a_non_finite_loss_is_seen_within_moments(tmp_path: Path) -> None:
