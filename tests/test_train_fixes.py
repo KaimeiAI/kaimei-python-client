@@ -274,3 +274,125 @@ def test_the_first_optimizer_step_makes_the_optimizer_the_driver(tmp_path: Path)
         run.log({"train/acc": 0.5})
     assert run._driver == "pytorch" and run.step == 3 and not P._losses()
     run.finish()
+
+
+# --- 6. kaimei sync and a writer that looks gone -------------------------------------------------------------------
+
+
+def _offline_run(tmp_path: Path, points: int) -> Any:
+    run = kaimei.init(project="p", dir=tmp_path, sync="offline", **OPTIONS)
+    for _ in range(points):
+        run.log({"train/loss": 1.0})
+    run._flush()
+    return run
+
+
+def _hold_lock(run: Any, **changes: Any) -> None:
+    """The writer's lock as another holder would have it, untouched for two minutes."""
+    import os
+    import time
+
+    lock = run.dir / "writer.lock"
+    run._writer_lock.held = False  # the run's journal thread no longer touches it
+    info = json.loads(lock.read_text(encoding="utf-8"))
+    info.update(changes)
+    lock.write_text(json.dumps(info), encoding="utf-8")
+    old = time.time() - 120
+    os.utime(lock, (old, old))
+
+
+def _sleeper() -> Any:
+    import subprocess
+    import sys
+
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+
+
+def test_sync_never_marks_a_paused_writer_on_this_machine_crashed(tmp_path: Path) -> None:
+    """A writer.lock untouched for two minutes (a suspended laptop) whose process still runs: the run is not crashed,
+    and everything it writes later still arrives."""
+    import time
+
+    from kaimei.train.sync import journal_finished, sync_journal
+
+    fake = FakeKaimei()
+    run = _offline_run(tmp_path, 100)
+    child = _sleeper()
+    try:
+        _hold_lock(run, pid=child.pid, t=int(time.time() * 1000) + 5000)
+        first = sync_journal(run.dir, fake.client(), progress=False)
+    finally:
+        child.kill()
+        child.wait()
+    assert first.outcome == "uploaded so far (its process is still writing)"
+    assert fake.runs[run.id]["status"] == "running" and not journal_finished(run.dir)
+    for _ in range(200):
+        run.log({"train/loss": 1.0})
+    run.finish()
+    second = sync_journal(run.dir, fake.client(), progress=False)
+    assert second.outcome == "uploaded"
+    assert fake.runs[run.id]["status"] == "finished" and len(fake.steps(run.id, "train/loss")) == 300
+
+
+def test_sync_marks_crashed_by_a_request_so_a_writer_that_goes_on_loses_nothing(tmp_path: Path) -> None:
+    """A writer on another host (its process can't be asked) whose lock looks two minutes old is taken for gone and
+    the run is said to have crashed, but by a request: no record is added to the journal, so when the writer goes on,
+    its later points and its own end still arrive (they were lost behind a crash record in a newer segment)."""
+    from kaimei.train.journal import segments
+    from kaimei.train.sync import journal_finished, sync_journal
+
+    fake = FakeKaimei()
+    run = _offline_run(tmp_path, 100)
+    _hold_lock(run, host="another-host")
+    before = list(segments(run.dir))
+    first = sync_journal(run.dir, fake.client(), progress=False)
+    assert first.outcome == "uploaded" and fake.runs[run.id]["status"] == "crashed"
+    assert list(segments(run.dir)) == before and not journal_finished(run.dir)
+    assert sync_journal(run.dir, fake.client(), progress=False).outcome == "up to date"  # said once
+    assert fake.runs[run.id]["status"] == "crashed"
+    for _ in range(200):
+        run.log({"train/loss": 1.0})
+    run.finish()
+    second = sync_journal(run.dir, fake.client(), progress=False)
+    assert second.outcome == "uploaded"
+    assert fake.runs[run.id]["status"] == "finished" and len(fake.steps(run.id, "train/loss")) == 300
+
+
+def test_a_lock_held_by_a_dead_or_reused_process_id_is_free() -> None:
+    import os
+    import time
+
+    from kaimei.train._util import _windows_process, process_info
+
+    child = _sleeper()
+    try:
+        alive, started = process_info(child.pid)
+        assert alive is True and started is not None and abs(started - time.time()) < 60
+        if os.name == "nt":  # without psutil, Windows is asked through OpenProcess
+            alive, started = _windows_process(child.pid)
+            assert alive is True and started is not None and abs(started - time.time()) < 60
+    finally:
+        child.kill()
+        child.wait()
+    assert process_info(child.pid)[0] is False
+    if os.name == "nt":
+        assert _windows_process(child.pid)[0] is False
+
+
+def test_sync_takes_a_lock_whose_process_id_was_reused_for_gone(tmp_path: Path) -> None:
+    import time
+
+    from kaimei.train.sync import sync_journal
+
+    fake = FakeKaimei()
+    run = _offline_run(tmp_path, 10)
+    child = _sleeper()
+    try:
+        # The lock was taken a minute before that process started: its id was reused, the writer is gone.
+        _hold_lock(run, pid=child.pid, t=int((time.time() - 60) * 1000))
+        sync_journal(run.dir, fake.client(), progress=False)
+    finally:
+        child.kill()
+        child.wait()
+    assert fake.runs[run.id]["status"] == "crashed"
+    run.finish()

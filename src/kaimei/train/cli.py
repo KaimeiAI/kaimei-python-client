@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, List, Optional, Sequence
 
 from .._credentials import store
-from ._util import journal_root, lock_is_fresh, read_json
+from ._util import holder_alive, journal_root, lock_is_fresh, read_json
 from .journal import T_FINISH, JournalReader, find_journals, read_manifest
 
 
@@ -117,23 +117,30 @@ def local_status(directory: Path) -> dict:
     total = 0
     last_type = None
     last_finish: Optional[dict] = None
+    end = [0, 0]
     reader = JournalReader(directory)
     for entry in reader.entries():
         total += entry.points
         last_type = entry.type
+        end = list(entry.end)
     if last_type == T_FINISH:
         for record in reader.records():
             if record.type == T_FINISH and isinstance(record.header, dict):
                 last_finish = record.header
     state = read_json(directory / "upload.json") or {}
-    if lock_is_fresh(directory / "writer.lock"):
+    if holder_alive(directory / "writer.lock"):
         status = "running"
     elif last_finish is not None:
         status = str(last_finish.get("status") or "finished")
     else:
         status = "crashed"
     uploaded = int(state.get("points") or 0) if isinstance(state, dict) else 0
-    complete = bool(isinstance(state, dict) and state.get("finished")) and last_type == T_FINISH and uploaded >= total
+    ended = isinstance(state, dict) and (
+        (bool(state.get("finished")) and last_type == T_FINISH)
+        # kaimei sync told Kaimei the run crashed, and nothing was written after
+        or (state.get("crashed") == end and status == "crashed")
+    )
+    complete = bool(ended) and uploaded >= total
     create = manifest.get("create") or {}
     return {
         "run_id": manifest.get("run_id") or directory.name,
@@ -248,7 +255,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
     freed = kept = 0
     for directory in journals:
         info = local_status(directory)
-        busy = lock_is_fresh(directory / "writer.lock") or lock_is_fresh(directory / "upload.lock")
+        busy = holder_alive(directory / "writer.lock") or lock_is_fresh(directory / "upload.lock")
         old_enough = cutoff is None or (directory / "manifest.json").stat().st_mtime <= cutoff
         if info["complete"] and not busy and old_enough:
             size = sum(p.stat().st_size for p in directory.rglob("*") if p.is_file())

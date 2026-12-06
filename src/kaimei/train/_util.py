@@ -14,7 +14,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, Set, Union
+from typing import Any, Dict, Optional, Set, Tuple, Union
 
 log = logging.getLogger("kaimei")
 
@@ -273,25 +273,91 @@ def lock_is_fresh(path: Path, stale: float = 60.0) -> bool:
 
 
 def _pid_alive(pid: int) -> Optional[bool]:
-    """Whether a process id is running, or None when this platform can't tell safely (Windows without psutil:
-    there ``os.kill(pid, 0)`` would terminate the process)."""
+    """Whether a process id is running, or None when this platform can't tell safely (on Windows ``os.kill(pid, 0)``
+    would terminate the process, so it is asked with ``OpenProcess``)."""
+    return process_info(pid)[0]
+
+
+def process_info(pid: int) -> Tuple[Optional[bool], Optional[float]]:
+    """Whether process ``pid`` is running on this machine, and when it started (epoch seconds); each None when this
+    platform can't tell."""
     try:
         import psutil
 
-        return bool(psutil.pid_exists(pid))
+        try:
+            process = psutil.Process(pid)
+            if process.status() == psutil.STATUS_ZOMBIE:
+                return False, None
+            return True, float(process.create_time())
+        except psutil.NoSuchProcess:
+            return False, None
+        except Exception:  # noqa: BLE001 - access denied and the like: it exists
+            return bool(psutil.pid_exists(pid)), None
     except ImportError:
         pass
+    if os.name == "nt":
+        return _windows_process(pid)
     if os.name == "posix":
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
-            return False
+            return False, None
         except PermissionError:
-            return True
+            return True, None
         except OSError:
-            return None
+            return None, None
+        return True, None
+    return None, None
+
+
+def _windows_process(pid: int) -> Tuple[Optional[bool], Optional[float]]:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            error = ctypes.get_last_error()  # type: ignore[attr-defined]
+            return (False if error == 87 else True if error == 5 else None), None  # no such process / access denied
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return None, None
+            times = [wintypes.FILETIME() for _ in range(4)]
+            started = None
+            if kernel32.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+                ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime  # 100 ns since 1601
+                started = ticks / 1e7 - 11644473600.0
+            return code.value == 259, started  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001
+        return None, None
+
+
+def holder_alive(path: Path) -> bool:
+    """Whether a lock's holder may still be at work, judged by more than the lock's age: one touched within a minute,
+    or one held by a process still running on this machine however old it looks (a suspended laptop, or a paused
+    process, touches nothing), unless that process id now belongs to a process started after the lock was taken."""
+    if lock_is_fresh(path):
         return True
-    return None
+    info = read_json(path)
+    if not isinstance(info, dict) or info.get("host") != socket.gethostname() or not isinstance(info.get("pid"), int):
+        return False
+    pid = int(info["pid"])
+    if pid == os.getpid():
+        return True
+    alive, started = process_info(pid)
+    if not alive:
+        return False
+    taken = info.get("t")
+    return not (isinstance(taken, (int, float)) and started is not None and started > taken / 1000.0 + 1.0)
 
 
 class Once:
@@ -338,6 +404,7 @@ __all__ = [
     "default_goal",
     "dumps",
     "from_wire",
+    "holder_alive",
     "iso",
     "journal_root",
     "json_safe",
@@ -346,6 +413,7 @@ __all__ = [
     "new_run_id",
     "new_writer_id",
     "now_ms",
+    "process_info",
     "read_json",
     "run_url",
     "warn_once",

@@ -2,8 +2,10 @@
 
 Each journal is uploaded by one process at a time (``upload.lock``); one whose own process is still uploading it
 (a live run) is skipped. A journal whose writer died without finishing its run is finished as ``crashed`` once
-everything in it is in Kaimei. Uploading again is always safe: batches carry their writer's sequence numbers, so
-Kaimei stores each one once.
+everything in it is in Kaimei: by a request, never a record added to the journal, so a writer that was only paused
+(a suspended laptop, a host whose clock runs differently) keeps writing a journal that uploads as before, and its
+next batch sets the run running again. Uploading again is always safe: batches carry their writer's sequence
+numbers, so Kaimei stores each one once.
 """
 
 from __future__ import annotations
@@ -13,19 +15,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence
 
-from ._util import iso, journal_root, lock_is_fresh
+from ._util import holder_alive, iso, journal_root, lock_is_fresh, log
 from .journal import (
     T_FINISH,
     JournalReader,
-    JournalWriter,
     find_journals,
     is_journal,
-    json_record,
     read_manifest,
     segment_name,
     segments,
 )
-from .uploader import Progress, Uploader
+from .uploader import Progress, Uploader, _error
 
 if TYPE_CHECKING:
     from ..client import Kaimei
@@ -81,7 +81,8 @@ def sync_journal(
     run_id = str(manifest.get("run_id") or directory.name)
     if not manifest:
         return SyncResult(run_id, directory, "skipped: not a Kaimei run journal")
-    writer_alive = lock_is_fresh(directory / "writer.lock")
+    # Not by the lock's age alone: on this machine a process still running is a writer that may write again.
+    writer_alive = holder_alive(directory / "writer.lock")
     if lock_is_fresh(directory / "upload.lock"):
         return SyncResult(run_id, directory, "skipped: another process is uploading it (a live run still going)")
     uploader = Uploader(directory, client, live=False)
@@ -92,9 +93,6 @@ def sync_journal(
         return SyncResult(run_id, directory, "skipped: another process is uploading it")
     try:
         before = int(uploader.state.get("points") or 0)
-        if not writer_alive and not journal_finished(directory):
-            # Its process died without finishing the run: once the rest is in, Kaimei hears it crashed.
-            _finish_crashed(directory)
         total = uploader.remaining_points()
         bar = Progress(total, run_id, stream=stream, enabled=progress)
         ok = uploader.drain(progress=bar, stall=stall)
@@ -103,8 +101,12 @@ def sync_journal(
             bar.close(ok, uploader.disabled or "")
         if not ok:
             return SyncResult(run_id, directory, f"stopped: {uploader.disabled or 'Kaimei did not answer'}", sent)
-        if writer_alive and not journal_finished(directory):
-            return SyncResult(run_id, directory, "uploaded so far (its process is still writing)", sent)
+        if not journal_finished(directory):
+            if writer_alive:
+                return SyncResult(run_id, directory, "uploaded so far (its process is still writing)", sent)
+            # Its process died without finishing the run: with the rest in, Kaimei hears it crashed.
+            if _say_crashed(uploader, directory) is None:
+                return SyncResult(run_id, directory, "stopped: Kaimei did not take the run's end (crashed)", sent)
         return SyncResult(run_id, directory, "uploaded" if sent or total else "up to date", sent)
     finally:
         uploader.lock.release()
@@ -122,7 +124,13 @@ def last_written(directory: Path) -> Optional[float]:
     return max(times) if times else None
 
 
-def _finish_crashed(directory: Path) -> None:
+def _say_crashed(uploader: Uploader, directory: Path) -> Optional[bool]:
+    """``POST /v1/runs/{id}/finish`` with ``crashed``: True when sent now, False when it was sent before and the
+    journal hasn't grown since, None when Kaimei didn't take it (the next sync tries again). Where the journal ended
+    is kept in ``upload.json`` (``crashed``), so ``kaimei runs ls --local`` and ``kaimei gc`` know the run is done."""
+    end = list(JournalReader(directory).end())
+    if uploader.state.get("crashed") == end:
+        return False
     body = {
         "status": "crashed",
         # When the process stopped writing, not when someone synced it: a run synced the next day trained for
@@ -137,11 +145,19 @@ def _finish_crashed(directory: Path) -> None:
         "summary": {},
         "model": None,
     }
-    writer = JournalWriter(directory)
     try:
-        writer.append([json_record(T_FINISH, body)])
-    finally:
-        writer.close()
+        status, data, _headers = uploader._send_json("POST", f"/v1/runs/{uploader.run_id}/finish", body)
+    except Exception:  # noqa: BLE001 - Kaimei unreachable: the next sync says it
+        log.debug("Kaimei: sending run %s's crash failed.", uploader.run_id, exc_info=True)
+        return None
+    if status != 200:
+        log.warning(
+            "Kaimei: run %s's end (crashed) wasn't taken: %s.", uploader.run_id, _error(data).get("message") or status
+        )
+        return None
+    uploader.state["crashed"] = end
+    uploader._save()
+    return True
 
 
 def sync(
