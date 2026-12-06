@@ -84,6 +84,20 @@ def test_governor_doubles_the_interval_past_the_budget() -> None:
     assert off.captured(1.0, 10) is None  # detail="max" ignores the budget
 
 
+def test_the_first_capture_is_a_warm_up_the_governor_ignores() -> None:
+    """On a GPU the first capture loads kernels once (seconds); later ones take milliseconds. Found end to end: the
+    warm-up counted, and a 5 ms-per-step CUDA run was slowed from every 10 steps to every 6,400, for good."""
+    schedule = I.Schedule()
+    governor = I.Governor(schedule, budget=0.03)
+    for _ in range(10):
+        governor.step(0.005)
+    assert governor.captured(6.5, 1) is None  # the warm-up
+    for n in range(10, 200, 10):
+        assert governor.captured(0.001, n) is None  # 1 ms every 10 steps of 5 ms: 2 %
+    assert schedule.factor == 1
+    assert governor.total_capture == pytest.approx(6.5 + 19 * 0.001)
+
+
 def test_layers_globs_and_the_tensor_limit(caplog) -> None:
     names = [f"encoder.{i}.weight" for i in range(10)] + ["head.weight", "head.bias"]
     assert I.select(names, "head.*") == [10, 11]

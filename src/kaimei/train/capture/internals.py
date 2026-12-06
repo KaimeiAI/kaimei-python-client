@@ -143,6 +143,11 @@ class Governor:
         """A capture at step ``n`` cost ``seconds``. Returns the governor event's payload when it slowed down."""
         self.captures += 1
         self.total_capture += seconds
+        if self.captures == 1:
+            # The first capture pays once for what every later one reuses (a GPU loads each kernel on its first use;
+            # hooks and copies are set up), so it says nothing about the cost from then on. Counted, it made a CUDA
+            # run's governor slow capture 640-fold for good: seconds once, against milliseconds after.
+            return None
         self.capture_time = seconds if self.capture_time is None else 0.7 * self.capture_time + 0.3 * seconds
         if self.step_time is None or self.samples < 5:
             return None
