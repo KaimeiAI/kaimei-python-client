@@ -292,7 +292,21 @@ class Run(Listener):
         self.rank, self.world_size = _distributed(rank, world_size)
         self._log_rank = self.rank == 0 or all_ranks
 
-        run_id = str(id or os.environ.get("KAIMEI_RUN_ID") or _shared_id(self.world_size) or new_run_id())
+        given = id or os.environ.get("KAIMEI_RUN_ID")
+        shared = None if given else _shared_id(self.world_size, self.rank)
+        if not given and shared is None and self.world_size > 1 and self.rank > 0:
+            # Nothing tells this job's ranks apart from another's, and rank 0's id couldn't be asked for: a run of
+            # this rank's own would be one more run in Kaimei (counted against the plan), so it stays local.
+            warn_once(
+                "rank-own-run",
+                "Kaimei: rank %d can't join rank 0's run (no launcher job id: TORCHELASTIC_RUN_ID is %r and no "
+                "SLURM job, and no torchrun store to ask), so it keeps its journal here only. Pass the same id= on "
+                "every rank (or launch with torchrun --rdzv-id) to record them as one run.",
+                self.rank,
+                os.environ.get("TORCHELASTIC_RUN_ID"),
+            )
+            sync = self.sync = "offline"
+        run_id = str(given or shared or new_run_id())
         if not RUN_ID_RE.match(run_id):
             raise ValueError(f"A run id is run_ followed by 8 to 64 lowercase letters or digits, not {run_id!r}.")
         self.id = run_id
@@ -1634,8 +1648,16 @@ def _distributed(rank: Optional[int], world_size: Optional[int]) -> Tuple[int, i
     return int(found_rank or 0), max(1, int(found_world or 1))
 
 
-def _shared_id(world_size: int) -> Optional[str]:
-    """Every rank of one distributed job derives the same run id from the launcher's job id, so they join one run."""
+#: How long a rank waits for rank 0's run id in the job's store, and to reach that store.
+STORE_WAIT = 60.0
+STORE_CONNECT = 10.0
+_store_asks = 0
+
+
+def _shared_id(world_size: int, rank: int = 0) -> Optional[str]:
+    """Every rank of one distributed job gets the same run id, so they join one run: derived from the launcher's job
+    id (``torchrun --rdzv-id``, SLURM), else rank 0's own, shared through the job's store (plain ``torchrun`` sets
+    ``TORCHELASTIC_RUN_ID`` to ``none``). None when there is neither."""
     if world_size <= 1:
         return None
     elastic = os.environ.get("TORCHELASTIC_RUN_ID")
@@ -1645,8 +1667,51 @@ def _shared_id(world_size: int) -> Optional[str]:
     elif job:
         seed = f"slurm-{job}-{os.environ.get('SLURM_STEP_ID', '')}"
     else:
-        return None
+        return _store_id(rank)
     return "run_" + hashlib.sha256(seed.encode()).hexdigest()[:20]
+
+
+def _store_id(rank: int) -> Optional[str]:
+    """Rank 0's new run id, set in the job's key-value store (the default process group's, or the one torchrun's
+    agent keeps for its workers), and read there by the other ranks (each waits up to ``STORE_WAIT`` seconds for
+    it). The n-th ``init`` of each rank shares the n-th id. None without a store, or when the id doesn't come."""
+    global _store_asks
+    if "torch" not in sys.modules:
+        return None  # nothing is imported to find out
+    try:
+        import datetime
+
+        import torch.distributed as dist
+
+        if not dist.is_available():
+            return None
+        if dist.is_initialized():
+            store = dist.distributed_c10d._get_default_store()
+        elif os.environ.get("TORCHELASTIC_USE_AGENT_STORE") == "True" and os.environ.get("MASTER_PORT", "").isdigit():
+            address, port = os.environ.get("MASTER_ADDR") or "127.0.0.1", int(os.environ["MASTER_PORT"])
+            timeout = datetime.timedelta(seconds=STORE_CONNECT)
+            try:
+                store = dist.TCPStore(address, port, is_master=False, timeout=timeout, use_libuv=False)
+            except TypeError:  # a PyTorch before use_libuv
+                store = dist.TCPStore(address, port, is_master=False, timeout=timeout)
+        else:
+            return None
+        with _state:
+            _store_asks += 1
+            asked = _store_asks
+        attempt = os.environ.get("TORCHELASTIC_RESTART_COUNT", "0")
+        shared = dist.PrefixStore(f"kaimei/attempt_{attempt}/", store)
+        key = f"run_id/{asked}"
+        if rank == 0:
+            mine = new_run_id()
+            shared.set(key, mine)
+            return mine
+        shared.wait([key], datetime.timedelta(seconds=STORE_WAIT))
+        found = shared.get(key).decode("utf-8")
+        return found if RUN_ID_RE.match(found) else None
+    except Exception:  # noqa: BLE001 - no store, or no answer in time: the caller says what that means
+        logger.debug("Kaimei: rank %d couldn't share rank 0's run id.", rank, exc_info=True)
+        return None
 
 
 # --- the current run --------------------------------------------------------------------------------------------------

@@ -808,3 +808,63 @@ def test_a_watch_at_a_more_detailed_level_tells_kaimei(tmp_path: Path) -> None:
     stored = fake.runs[run.id]
     assert stored["create"]["detail"] == "standard"
     assert [p["detail"] for p in stored["patches"] if "detail" in p] == ["full"]
+
+
+# --- 7. plain torchrun: one run, not one per rank --------------------------------------------------------------------
+
+RANK_SCRIPT = """
+import os, sys
+import torch  # a torchrun script has imported it
+import kaimei
+run = kaimei.init(project="p", sync=sys.argv[2], dir=sys.argv[1], console=False, hardware=False, environment=False, quiet=True)
+print(run.id, run.sync, flush=True)
+run.finish()
+"""
+
+
+def _ranks(tmp_path: Path, agent_store: bool, sync: str = "offline") -> list:
+    """Two ranks as plain ``torchrun`` starts them (TORCHELASTIC_RUN_ID "none"), its agent's store hosted here
+    (torchrun itself can't make its store on this Windows build of PyTorch, which lacks libuv)."""
+    import datetime
+    import os
+    import subprocess
+    import sys
+
+    torch = pytest.importorskip("torch")
+    store = torch.distributed.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False, use_libuv=False,
+                                       timeout=datetime.timedelta(seconds=30))
+    script = tmp_path / "worker.py"
+    script.write_text(RANK_SCRIPT, encoding="utf-8")
+    src = str(Path(kaimei.__file__).resolve().parents[1])
+    procs = []
+    for rank in range(2):
+        env = dict(os.environ, PYTHONPATH=src, RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE="2", MASTER_ADDR="127.0.0.1",
+                   MASTER_PORT=str(store.port), TORCHELASTIC_RUN_ID="none", TORCHELASTIC_RESTART_COUNT="0", USE_LIBUV="0")
+        if agent_store:
+            env["TORCHELASTIC_USE_AGENT_STORE"] = "True"
+        else:
+            env.pop("TORCHELASTIC_USE_AGENT_STORE", None)
+        procs.append(subprocess.Popen([sys.executable, str(script), str(tmp_path / "runs"), sync], env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+    out = []
+    for proc in procs:
+        stdout, stderr = proc.communicate(timeout=120)
+        assert proc.returncode == 0, stderr[-2000:]
+        out.append((stdout.split(), stderr))
+    del store
+    return out
+
+
+def test_plain_torchrun_ranks_share_rank_0s_run(tmp_path: Path) -> None:
+    """torchrun without --rdzv-id sets TORCHELASTIC_RUN_ID to "none": every rank made a run of its own, each
+    counted against the plan. Rank 0's id now reaches the others through the store torchrun keeps for the job."""
+    (zero, _err0), (one, _err1) = _ranks(tmp_path, agent_store=True)
+    assert zero[0] == one[0] and zero[0].startswith("run_")
+    assert sorted(p.name for p in (tmp_path / "runs").iterdir()) == [zero[0], f"{zero[0]}.rank1"]
+
+
+def test_ranks_with_nothing_to_share_an_id_by_keep_their_journals_local(tmp_path: Path) -> None:
+    (zero, _err0), (one, err1) = _ranks(tmp_path, agent_store=False, sync="live")
+    assert zero[0] != one[0]
+    assert zero[1] == "live" and one[1] == "offline"  # no second run in Kaimei
+    assert "Pass the same id=" in err1
