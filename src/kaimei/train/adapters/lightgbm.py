@@ -19,6 +19,7 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, Optional
 
+from .._util import json_safe
 from . import Patches, as_list, end_run, ensure_run, eval_prefixes, with_argument
 
 _patches = Patches()
@@ -66,6 +67,7 @@ class KaimeiCallback:
         self._options = run_options
         self._tree_stats = tree_stats
         self._last = time.perf_counter()
+        self._params_seen = False
 
     def __call__(self, env: Any) -> None:
         if self._run is None or self._run.finished:
@@ -76,6 +78,14 @@ class KaimeiCallback:
         run = self._run
         if run is None:
             return
+        if not self._params_seen:
+            self._params_seen = True
+            try:  # the parameters it trains with, as XGBoost's adapter records its own
+                params = {k: v for k, v in dict(env.params or {}).items() if not callable(v)}
+                if params:
+                    run.config.update({"lightgbm": json_safe(params)})
+            except Exception:  # noqa: BLE001
+                pass
         try:
             values: Dict[str, Any] = {}
             results = list(env.evaluation_result_list or [])

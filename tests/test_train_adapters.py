@@ -453,6 +453,9 @@ def test_lightgbm(tmp_path: Path) -> None:
     assert [s for s, _v in series["train/binary_logloss"]] == list(range(5)) and len(series["valid/binary_logloss"]) == 5
     assert all(v <= 4 for _s, v in series["tree/leaves"]) and "tree/gain" in series
     assert run["run"]["status"] == "finished"
+    # Its parameters are the run's config, as with XGBoost (found end to end: a LightGBM run's config was empty).
+    params = run["run"]["config"]["lightgbm"]
+    assert params["objective"] == "binary" and params["num_leaves"] == 4
 
 
 def test_lightgbm_stops_when_asked(tmp_path: Path) -> None:
