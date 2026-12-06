@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.22.0 — 2026-12-06
 
-Kaimei Training, phase 1 and 2 of the client: live monitoring of model training. Needs a Kaimei API with the
-training routes (`/v1/runs`); against an older one a run says so once and keeps its local journal for
+Kaimei Training: live monitoring of model training. Needs Kaimei API 1.13.0, which has the training
+routes (`/v1/runs`); against an older one a run says so once and keeps its local journal for
 `kaimei sync` later. `import kaimei` stays as light as before: none of this loads until it is used.
 
 ### Added
