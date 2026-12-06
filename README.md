@@ -1026,8 +1026,9 @@ run.watch(model, optimizer, layers=["encoder.*", "head.*"])  # glob patterns; at
 
 Statistics are computed on the device in a few fused operations (`torch._foreach_norm` covers every tensor in one
 launch) and copied off asynchronously; a background thread turns them into numbers, so the training thread never
-waits. The update ratio keeps a copy of the weights on capture steps; `update="estimate"` reads it from SGD, Adam or
-AdamW state instead. An overhead governor compares each capture's cost with the step time, and past the budget
+waits. The update ratio is read from SGD, Adam or AdamW state, with no copy of the weights; for other optimizers
+`update="exact"` copies the updated weights before each capture step (memory the size of the weights) to get it.
+An overhead governor compares each capture's cost with the step time, and past the budget
 (`overhead=0.03`) doubles the intervals (under a quarter of it, halves them again) and records a `governor` event;
 the first capture, which loads what later ones reuse, is left out. The run's summary says what capture cost.
 With data parallelism only rank 0 captures; with FSDP, FSDP2, tensor parallelism or ZeRO-3 each rank sums its shards

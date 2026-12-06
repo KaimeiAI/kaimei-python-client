@@ -789,8 +789,9 @@ class Run(Listener):
         ``"max"``. PyTorch modules, Keras models and scikit-learn estimators; ``optimizer`` is found by itself when
         left out. ``layers=`` takes glob patterns (``"encoder.*"``). Options: ``every=50`` (steps between captures
         after the first 500, which are every 10), ``overhead=0.03`` (the governor's budget), ``max_tensors=2000``,
-        ``update="exact"`` or ``"estimate"`` (no copy of the weights: the update is read from SGD, Adam or AdamW
-        state), ``scaler=`` (a ``GradScaler``, for the loss scale). Returns the capture engine, or None."""
+        ``update="exact"`` (update ratios are read from SGD, Adam or AdamW state; this copies the updated weights
+        before each capture step instead, which other optimizers need), ``scaler=`` (a ``GradScaler``, for the loss
+        scale). Returns the capture engine, or None."""
         try:
             tree = module_tree(model)
             if tree is not None:

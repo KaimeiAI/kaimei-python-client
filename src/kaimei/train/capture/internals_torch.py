@@ -3,8 +3,10 @@
 ``run.watch(model, optimizer)`` starts a :class:`TorchEngine` (``kaimei.autolog()`` starts one for a plain loop's
 optimizer, finding the model that owns its parameters). On a capture step:
 
-- the optimizer **pre-step** hook keeps the weights' sums of squares and, for the exact update ratio, a copy of the
-  weights (``update="estimate"`` keeps no copy and derives the update from SGD, Adam or AdamW state instead);
+- the optimizer **pre-step** hook keeps the weights' sums of squares. The update is derived from SGD, Adam or AdamW
+  state after the step, with no copy of the weights; ``update="exact"`` asks for a copy of the updated weights before
+  each capture step instead (memory the size of the weights, for a moment), the only way to get update ratios from
+  other optimizers;
 - the **post-step** hook reads the gradients (still in ``.grad``; read here so closures, as Lightning uses, have run),
   the update and the optimizer state; norms come from ``torch._foreach_norm``, one launch for every tensor;
 - at ``detail="full"`` forward hooks are attached for that step only (attached after the step before, removed after
@@ -185,7 +187,7 @@ class TorchEngine:
         every: Optional[int] = None,
         early_every: Optional[int] = None,
         overhead: float = OVERHEAD,
-        update: str = "exact",
+        update: Optional[str] = None,
         scaler: Any = None,
         sample: Optional[int] = None,
         histogram_every: int = HIST_EVERY,
@@ -195,7 +197,7 @@ class TorchEngine:
         hooks: bool = True,
     ) -> None:
         torch = _torch()
-        if update not in ("exact", "estimate"):
+        if update not in (None, "exact", "estimate"):
             raise ValueError('update is "exact" or "estimate".')
         self.run = run
         self.model = model
@@ -203,6 +205,7 @@ class TorchEngine:
         self.level = level(self.detail)
         self.schedule = Schedule(every, early_every)
         self.governor = Governor(self.schedule, overhead, enabled=self.level < 3)
+        # None: estimated from SGD, Adam and AdamW state; nothing copied, whatever the optimizer.
         self.update = update
         self.scaler = scaler
         # Values sampled per tensor for quantiles: at most SAMPLE (65,536); 16,384 at "full", where the governor's
@@ -493,17 +496,25 @@ class TorchEngine:
             return deltas
         owned = self._owned.get(optimizer) or set()
         group_of = {id(p): group for group in optimizer.param_groups for p in group["params"]}
+        # By default only the optimizers whose update is known exactly from their state (NAdam or RAdam keep Adam's
+        # moments, but step differently).
+        known = self.update == "estimate" or _estimable(optimizer)
         for k, i in enumerate(plist):
             p = self.params[i]
             if id(p) not in owned:
                 continue
-            estimate = _estimated_update(optimizer, group_of.get(id(p)), optimizer.state.get(p), weights[k], grads[k])
+            estimate = None
+            if known:
+                estimate = _estimated_update(optimizer, group_of.get(id(p)), optimizer.state.get(p), weights[k], grads[k])
             if estimate is None:
-                warn_once(
-                    f"estimate:{type(optimizer).__name__}",
-                    "Kaimei: update=\"estimate\" knows SGD, Adam and AdamW, not %s; its update ratios are left out.",
-                    type(optimizer).__name__,
-                )
+                if self.update == "estimate":
+                    message = "Kaimei: update=\"estimate\" knows SGD, Adam and AdamW, not %s; its update ratios are left out."
+                else:
+                    message = (
+                        "Kaimei: update ratios are read from SGD, Adam and AdamW state; for %s they are left out "
+                        "(watch(..., update=\"exact\") copies the weights before each capture step to get them)."
+                    )
+                warn_once(f"estimate:{type(optimizer).__name__}", message, type(optimizer).__name__)
                 deltas[k] = torch.full_like(weights[k], float("nan"))
             else:
                 deltas[k] = estimate
@@ -1136,6 +1147,16 @@ def _plain_id(value: Any) -> Any:
         return str(value)
 
 
+def _estimable(optimizer: Any) -> bool:
+    """Whether the update is read from this optimizer's state by default: ``torch.optim`` SGD, Adam and AdamW."""
+    try:
+        import torch.optim as optim
+
+        return isinstance(optimizer, (optim.SGD, optim.Adam, optim.AdamW))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _estimated_update(optimizer: Any, group: Any, state: Any, weight: Any, grad: Any) -> Any:
     """This step's update from the optimizer's state after the step, without a copy of the weights: SGD (with
     momentum, Nesterov and weight decay), Adam and AdamW (with AMSGrad). None for other optimizers."""
@@ -1160,22 +1181,25 @@ def _estimated_update(optimizer: Any, group: Any, state: Any, weight: Any, grad:
         adam = -(lr / bc1) * S.local(state["exp_avg"]) / denom
         decoupled = kind == "AdamW" or bool(group.get("decoupled_weight_decay"))
         if decoupled and decay:
-            # w_after = w_before * (1 - lr * decay) + adam, so the whole update is w_after - w_before:
-            before = (weight - adam) / (1 - lr * decay)
-            return weight - before
+            # w_after = w_before * (1 - lr * decay) + adam, so the whole update w_after - w_before is this (written
+            # without subtracting the weights, which loses the update's digits):
+            return (adam - lr * decay * weight) / (1 - lr * decay)
         return adam
     if kind == "SGD" or "momentum" in group:
+        # torch.optim.SGD: d = ±grad + decay * w_before; with momentum buf = momentum * buf + (1 - dampening) * d and
+        # d = buf (or d + momentum * buf, Nesterov); w_after = w_before - lr * d.
         momentum = float(group.get("momentum") or 0.0)
-        if momentum and "momentum_buffer" in state and state["momentum_buffer"] is not None:
-            buffer = S.local(state["momentum_buffer"])
-            if group.get("nesterov") and grad is not None:
-                direction = grad + (decay * weight if decay else 0.0) + momentum * buffer
-            else:
-                direction = buffer
-            return sign * lr * direction
+        buffer = S.local(state.get("momentum_buffer")) if momentum else None
+        if buffer is not None and not group.get("nesterov"):
+            return -lr * buffer
         if grad is None:
             return torch.zeros_like(weight)
-        return sign * lr * (grad + (decay * weight if decay else 0.0))
+        known = -sign * grad + (momentum * buffer if buffer is not None else 0.0)
+        if not decay:
+            return -lr * known
+        # The decay term holds w_before: w_after = w_before * (1 - lr * decay) - lr * known, so the update
+        # w_after - w_before is this (written without subtracting the weights, which loses the update's digits).
+        return -lr * (known + decay * weight) / (1 - lr * decay)
     return None
 
 

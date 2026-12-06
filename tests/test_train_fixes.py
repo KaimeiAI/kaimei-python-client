@@ -132,3 +132,90 @@ def test_a_refusal_that_names_nothing_leaves_out_one_record(tmp_path: Path, capl
     got = fake.steps(run.id, "train/loss")
     assert got == [i for i in range(3000) if not 1500 <= i < 1510]
     assert any("refused a journal record" in r.getMessage() for r in caplog.records)
+
+
+# --- 3. no copy of the weights by default -------------------------------------------------------------------------
+
+
+def _held_copies(monkeypatch: Any) -> list:
+    """Bytes of weight copies each capture step's pre-step hook holds across optimizer.step()."""
+    from kaimei.train.capture import internals_torch as T
+
+    held: list = []
+    original = T.TorchEngine._pre
+
+    def pre(self: Any, optimizer: Any, args: Any = None, kwargs: Any = None) -> None:
+        original(self, optimizer, args, kwargs)
+        state = self._states.get(optimizer)
+        if state is not None and state.capturing:
+            held.append(sum(t.numel() * t.element_size() for t in state.before or []))
+
+    monkeypatch.setattr(T.TorchEngine, "_pre", pre)
+    return held
+
+
+def _train(torch: Any, run: Any, model: Any, optimizer: Any, steps: int = 11) -> None:
+    x = torch.randn(16, 8, dtype=next(model.parameters()).dtype)
+    for _ in range(steps):
+        optimizer.zero_grad()
+        model(x).pow(2).mean().backward()
+        optimizer.step()
+        run.log({"train/loss": 0.0})
+
+
+def _ratios(directory: Path) -> Dict[int, Dict[str, float]]:
+    from kaimei.train.export import read_journals
+    from kaimei.train.journal import find_journals
+
+    out: Dict[int, Dict[str, float]] = {}
+    for m in read_journals(find_journals(directory))["layers"]:
+        if m["key"] == "layers/update_ratio":
+            for step, values in zip(m["step"], m["values"]):
+                out.setdefault(step, {}).update(zip(m["layers"], values))
+    return out
+
+
+@pytest.mark.parametrize("name", ["SGD", "Adam", "AdamW"])
+def test_the_default_update_ratio_copies_no_weights(tmp_path: Path, monkeypatch: Any, name: str) -> None:
+    """Under autolog at the default detail, every capture step cloned every updated weight before optimizer.step()
+    (memory the size of the model, from step 1). SGD, Adam and AdamW now give the same ratios from their state."""
+    torch = pytest.importorskip("torch")
+    held = _held_copies(monkeypatch)
+    ratios = []
+    for mode in ("default", "exact"):
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(torch.nn.Linear(8, 16), torch.nn.Tanh(), torch.nn.Linear(16, 4)).double()
+        optimizer = getattr(torch.optim, name)(model.parameters(), lr=0.01, weight_decay=0.01)
+        run = kaimei.init(dir=tmp_path / mode, sync="offline", **OPTIONS)
+        kaimei.autolog(["pytorch"])  # by default the engine starts by itself, at the first optimizer step
+        if mode == "exact":
+            run.watch(model, optimizer, update="exact")
+        held.clear()
+        _train(torch, run, model, optimizer)
+        run.finish()
+        kaimei.autolog(disable=True)
+        if mode == "default":
+            assert held == [0, 0]  # captures at updates 1 and 10, neither holding a copy
+        else:
+            assert len(held) == 2 and all(h > 0 for h in held)
+        ratios.append(_ratios(tmp_path / mode))
+    assert ratios[0].keys() == ratios[1].keys() == {1, 10}
+    for step, values in ratios[1].items():
+        for column, value in values.items():
+            assert ratios[0][step][column] == pytest.approx(value, rel=1e-9, abs=1e-15)
+
+
+def test_other_optimizers_leave_update_ratios_out_unless_asked(tmp_path: Path, monkeypatch: Any, caplog) -> None:
+    torch = pytest.importorskip("torch")
+    caplog.set_level(logging.WARNING, logger="kaimei")
+    held = _held_copies(monkeypatch)
+    model = torch.nn.Linear(8, 4)
+    optimizer = torch.optim.RMSprop(model.parameters(), lr=0.01)
+    run = kaimei.init(dir=tmp_path, sync="offline", **OPTIONS)
+    run.watch(model, optimizer)
+    _train(torch, run, model, optimizer)
+    run.finish()
+    assert held == [0, 0]
+    ratios = _ratios(tmp_path)
+    assert ratios and all(v != v for values in ratios.values() for v in values.values())  # NaN: left out
+    assert any('update="exact"' in r.getMessage() for r in caplog.records)
