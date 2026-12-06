@@ -438,3 +438,210 @@ def test_install_leaves_the_real_wandbs_own_lazy_imports_alone(tmp_path: Path) -
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
     assert out.returncode == 0, out.stderr[-2000:]
     assert out.stdout.split("\n")[:4] == ["a real wandb run", "SourceFileLoader", "True True", "_StubFinder"]
+
+
+# --- 5. importers and kaimei sync read only inside their folder -----------------------------------------------------
+
+SECRET = b"km_live_SECRET_FAKE_KEY"
+
+
+def _link_folder(link: Path, target: Path) -> None:
+    """A link to a folder: a junction on Windows (no privilege needed), a symbolic link elsewhere."""
+    import os
+
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def _victim(tmp_path: Path) -> Path:
+    home = tmp_path / "victim-home"
+    (home / ".kaimei").mkdir(parents=True)
+    (home / ".kaimei" / "credentials.json").write_bytes(b'{"api_key": "' + SECRET + b'"}')
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "id_rsa").write_bytes(b"-----BEGIN OPENSSH PRIVATE KEY----- " + SECRET)
+    return home
+
+
+def _mlruns(tmp_path: Path, artifact_uri: str) -> Path:
+    shared = tmp_path / "shared-mlruns"
+    run = shared / "0" / "abc123"
+    (run / "metrics").mkdir(parents=True)
+    (shared / "0" / "meta.yaml").write_text("experiment_id: '0'\nname: shared-exp\nlifecycle_stage: active\n", encoding="utf-8")
+    (run / "meta.yaml").write_text(
+        "run_id: abc123\nrun_name: baseline\nstatus: 3\nstart_time: 1700000000000\nend_time: 1700000100000\n"
+        f"lifecycle_stage: active\nartifact_uri: {artifact_uri}\n",
+        encoding="utf-8",
+    )
+    (run / "metrics" / "loss").write_text("1700000000000 0.5 0\n", encoding="utf-8")
+    return shared
+
+
+def _uploaded(fake: FakeKaimei) -> list:
+    return [info.get("file") or b"" for stored in fake.runs.values() for info in stored.get("files", [])]
+
+
+def test_an_mlflow_artifact_uri_outside_the_folder_is_never_read(tmp_path: Path) -> None:
+    """A shared mlruns folder whose run says its artifacts are in your home folder: `kaimei import mlflow` copied and
+    uploaded ~/.kaimei/credentials.json and ~/.ssh/id_rsa."""
+    from kaimei.train.importers import import_runs, importer_for
+
+    home = _victim(tmp_path)
+    shared = _mlruns(tmp_path, home.resolve().as_uri())
+    fake = FakeKaimei()
+    results = import_runs(importer_for("mlflow", str(shared)), client=fake.client(), dir=str(tmp_path / "runs"), progress=False)
+    assert [r.outcome for r in results] == ["imported"]
+    assert fake.steps(next(iter(fake.runs)), "loss") == [0]
+    assert not any(SECRET in content for content in _uploaded(fake))
+    assert not any(SECRET in p.read_bytes() for p in (tmp_path / "runs").rglob("*") if p.is_file())
+
+
+def test_an_mlflow_run_keeps_its_own_artifacts(tmp_path: Path) -> None:
+    from kaimei.train.importers import import_runs, importer_for
+
+    shared = _mlruns(tmp_path, "")
+    own = shared / "0" / "abc123" / "artifacts"
+    (own / "model").mkdir(parents=True)
+    (own / "model" / "weights.txt").write_text("mine", encoding="utf-8")
+    meta = shared / "0" / "abc123" / "meta.yaml"
+    meta.write_text(meta.read_text(encoding="utf-8").replace("artifact_uri: ", f"artifact_uri: {own.resolve().as_uri()}"), encoding="utf-8")
+    fake = FakeKaimei()
+    import_runs(importer_for("mlflow", str(shared)), client=fake.client(), dir=str(tmp_path / "runs"), progress=False)
+    assert b"mine" in _uploaded(fake)
+
+
+def test_a_unc_artifact_uri_is_never_looked_at(tmp_path: Path, monkeypatch: Any) -> None:
+    """On Windows, looking at \\\\host\\share connects to that host and sends the user's NTLM credentials."""
+    import os
+    import pathlib
+
+    from kaimei.train.importers import mlflow as M
+
+    shared = _mlruns(tmp_path, "")
+    root = shared.resolve()
+    seen: list = []
+
+    def spy(name: str, original: Any) -> Any:
+        def look(path: Any, *args: Any, **kwargs: Any) -> Any:
+            text = os.fspath(path) if isinstance(path, (str, os.PathLike)) else ""
+            if "attacker" in text:
+                seen.append((name, text))
+                raise OSError("no network in this test")
+            return original(path, *args, **kwargs)
+
+        return look
+
+    for name in ("stat", "lstat", "scandir", "listdir", "readlink"):
+        monkeypatch.setattr(os, name, spy(name, getattr(os, name)))
+    monkeypatch.setattr(os.path, "realpath", spy("realpath", os.path.realpath))
+    for name in ("stat", "lstat", "resolve", "is_dir", "exists"):
+        monkeypatch.setattr(pathlib.Path, name, spy(name, getattr(pathlib.Path, name)))
+    for uri in (
+        "file:////attacker.invalid/share",
+        "file://attacker.invalid/share/artifacts",
+        "file:///%5C%5Cattacker.invalid%5Cshare",
+        "file:" + "\\\\attacker.invalid\\share",
+    ):
+        assert M._artifact_dir({"artifact_uri": uri}, shared / "0" / "abc123", root) is None, uri
+    assert seen == []
+
+
+def test_links_out_of_an_mlruns_folder_are_not_followed(tmp_path: Path) -> None:
+    """A run's params folder and artifacts folder that are links (a junction on Windows) to your home folder."""
+    from kaimei.train.importers import import_runs, importer_for
+
+    home = _victim(tmp_path)
+    shared = _mlruns(tmp_path, "")
+    run = shared / "0" / "abc123"
+    try:
+        _link_folder(run / "artifacts", home / ".ssh")
+        _link_folder(run / "params", home / ".kaimei")
+    except OSError as exc:
+        pytest.skip(f"can't make a folder link here: {exc}")
+    fake = FakeKaimei()
+    import_runs(importer_for("mlflow", str(shared)), client=fake.client(), dir=str(tmp_path / "runs"), progress=False)
+    stored = next(iter(fake.runs.values()))
+    assert SECRET.decode() not in json.dumps(stored.get("create") or {})
+    assert not any(SECRET in content for content in _uploaded(fake))
+
+
+def test_a_neptune_export_with_a_run_linked_from_elsewhere_is_left_out(tmp_path: Path) -> None:
+    from kaimei.train.importers import import_runs, importer_for
+
+    elsewhere = tmp_path / "elsewhere" / "run-x"
+    (elsewhere / "series" / "train").mkdir(parents=True)
+    (elsewhere / "run.json").write_text(json.dumps({"sys": {"id": "X-1"}, "token": SECRET.decode()}), encoding="utf-8")
+    (elsewhere / "series" / "train" / "loss.csv").write_text("step,value\n0,1.5\n", encoding="utf-8")
+    export = tmp_path / "export"
+    mine = export / "run-a"
+    (mine / "series" / "train").mkdir(parents=True)
+    (mine / "run.json").write_text(json.dumps({"sys": {"id": "A-1"}}), encoding="utf-8")
+    (mine / "series" / "train" / "loss.csv").write_text("step,value\n0,0.5\n1,0.4\n", encoding="utf-8")
+    try:
+        _link_folder(export / "run-x", elsewhere)
+    except OSError as exc:
+        pytest.skip(f"can't make a folder link here: {exc}")
+    fake = FakeKaimei()
+    import_runs(importer_for("neptune", str(export)), client=fake.client(), dir=str(tmp_path / "runs"), progress=False)
+    assert len(fake.runs) == 1
+    stored = next(iter(fake.runs.values()))
+    assert "X-1" not in json.dumps(stored["create"]) and SECRET.decode() not in json.dumps(stored["create"])
+
+
+@pytest.mark.parametrize("named", ["absolute", "dotdot"])
+def test_kaimei_sync_uploads_no_file_outside_the_journal(tmp_path: Path, named: str) -> None:
+    """A journal someone handed over, synced with `kaimei sync DIR`: its file record named any local file."""
+    import os
+
+    from kaimei.train.importers import JournalOut
+    from kaimei.train.journal import T_FILE, json_record
+    from kaimei.train.sync import sync_journal
+
+    home = _victim(tmp_path)
+    secret = home / ".kaimei" / "credentials.json"
+    journal = tmp_path / "handed-over" / "run_0123456789abcdef0123"
+    create = {"id": "run_0123456789abcdef0123", "name": "colleague-run", "sync": "after", "source": "import", "config": {}}
+    out = JournalOut(journal, create, 1700000000000)
+    path = str(secret.resolve()) if named == "absolute" else os.path.relpath(secret, journal).replace(os.sep, "/")
+    info = {"path": path, "kind": "other", "name": "notes.txt", "step": 0, "time": 1700000000000, "size": 1, "sha256": "x", "content_type": "text/plain"}
+    out.journal.append([json_record(T_FILE, info)])
+    out.finish("finished", 1700000001000, {})
+    fake = FakeKaimei()
+    result = sync_journal(journal, fake.client(), progress=False)
+    assert result.outcome == "up to date" or result.outcome == "uploaded"
+    assert fake.runs["run_0123456789abcdef0123"]["status"] == "finished"
+    assert _uploaded(fake) == []
+
+
+def test_a_checkpoint_record_names_no_file_outside_the_journal(tmp_path: Path) -> None:
+    from kaimei.train.checkpoints import load_extraction
+
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"spec": {"secret": SECRET.decode()}}), encoding="utf-8")
+    journal = tmp_path / "journal"
+    journal.mkdir()
+    for named in (str(outside), "../outside.json"):
+        with pytest.raises(FileNotFoundError):
+            load_extraction(journal, {"structure": named})
+
+
+def test_tensorboard_reads_no_events_linked_from_outside_the_log_directory(tmp_path: Path) -> None:
+    pytest.importorskip("tensorboard")
+    pytest.importorskip("torch")
+    from torch.utils.tensorboard import SummaryWriter
+
+    from kaimei.train.importers.tensorboard import event_dirs
+
+    for folder in (tmp_path / "logs" / "mine", tmp_path / "elsewhere" / "theirs"):
+        writer = SummaryWriter(str(folder))
+        writer.add_scalar("loss", 1.0, 0)
+        writer.close()
+    try:
+        _link_folder(tmp_path / "logs" / "linked", tmp_path / "elsewhere" / "theirs")
+    except OSError as exc:
+        pytest.skip(f"can't make a folder link here: {exc}")
+    root = (tmp_path / "logs").resolve()
+    assert [folder.name for folder, _files in event_dirs(root)] == ["mine"]

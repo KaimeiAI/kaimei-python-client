@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 
 import httpx
 
-from ._util import FileLock, Once, atomic_write_json, json_safe, log, read_json, wire_float
+from ._util import FileLock, Once, atomic_write_json, inside, json_safe, log, read_json, wire_float
 from .journal import (
     BARRIERS,
     MANIFEST,
@@ -853,11 +853,16 @@ class Uploader:
 
     def _send_file(self, record: Record) -> Tuple[int, Any, Mapping[str, str]]:
         info = record.header
-        path = self.dir / str(info.get("path") or "")
+        named = str(info.get("path") or "")
+        # Only a file inside this journal's folder: a journal handed over (kaimei sync) could name any file of yours,
+        # or a UNC path whose look sends your credentials to its host. Never looked at outside the folder.
+        path = inside(self.dir, named) if named else None
         try:
+            if path is None or not path.is_file():
+                raise FileNotFoundError(named)
             content = path.read_bytes()
         except OSError:
-            log.warning("Kaimei: file %s of run %s is gone from the journal; skipped.", path, self.run_id)
+            log.warning("Kaimei: file %s of run %s is not in its journal folder; skipped.", named, self.run_id)
             return 200, None, {}
         form = {"kind": str(info.get("kind") or "other"), "name": str(info.get("name") or path.name)}
         if info.get("key"):

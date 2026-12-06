@@ -28,6 +28,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
+from .._util import files_inside, inside
 from . import Importer, Item, Point, SourceRun, epoch_ms, flatten, number, system_key
 from .files import KEY_COLUMNS, RUN_COLUMNS, _first, _json_or_text, long_points, read_rows
 
@@ -99,7 +100,9 @@ class NeptuneImporter(Importer):
         self.project = project
 
     def runs(self) -> Iterator[SourceRun]:
-        folders = sorted({p.parent for name in FIELD_FILES for p in self.root.rglob(name)}) if self.root.is_dir() else []
+        # Files inside the export only: a link out of it is never read (see kaimei.train._util.inside).
+        listed = files_inside(self.root, self.root) if self.root.is_dir() else []
+        folders = sorted({(self.root / name).parent for name, _path in listed if name.rsplit("/", 1)[-1] in FIELD_FILES})
         if folders:
             for folder in folders:
                 yield self._folder_run(folder)
@@ -109,28 +112,35 @@ class NeptuneImporter(Importer):
     def _folder_run(self, folder: Path) -> SourceRun:
         fields: Dict[str, Any] = {}
         for name in FIELD_FILES:
-            if (folder / name).is_file():
-                fields = json.loads((folder / name).read_text(encoding="utf-8"))
+            found = inside(self.root, folder / name)
+            if found is not None and found.is_file():
+                fields = json.loads(found.read_text(encoding="utf-8"))
                 break
         described = describe(fields, folder.name)
         project = self.project or (folder.parent.name if folder.parent != self.root.parent and folder.parent != self.root else None)
-        series_root = folder / "series" if (folder / "series").is_dir() else folder
+        series = inside(self.root, folder / "series")
+        series_root = folder / "series" if series is not None and series.is_dir() else folder
 
         def items() -> Iterator[Item]:
-            for path in sorted(series_root.rglob("*")):
-                if path.is_file() and path.suffix.lower() in SERIES_SUFFIXES and path.name not in FIELD_FILES:
-                    key = path.relative_to(series_root).with_suffix("").as_posix()
-                    yield from _series_points(path, _series_key(key))
+            for name, path in files_inside(self.root, series_root):
+                stem, suffix = os.path.splitext(name)
+                if suffix.lower() in SERIES_SUFFIXES and name.rsplit("/", 1)[-1] not in FIELD_FILES:
+                    yield from _series_points(path, _series_key(stem))
 
         return SourceRun(tool=self.tool, project=project or self.root.name, items=items, **described)
 
     def _table_runs(self) -> Iterator[SourceRun]:
-        tables = [self.root] if self.root.is_file() else [p for p in sorted(self.root.iterdir()) if p.is_file() and p.suffix.lower() in SERIES_SUFFIXES and not p.stem.startswith("runs")]
+        tables = [self.root] if self.root.is_file() else [
+            path
+            for name, path in files_inside(self.root, self.root, recursive=False)
+            if os.path.splitext(name)[1].lower() in SERIES_SUFFIXES and not name.startswith("runs")
+        ]
         described: Dict[str, Dict[str, Any]] = {}
         for name in ("runs.csv", "runs.jsonl", "runs.json"):
             folder = self.root if self.root.is_dir() else self.root.parent
-            if (folder / name).is_file():
-                for row in read_rows(folder / name):
+            found = inside(folder, folder / name)
+            if found is not None and found.is_file():
+                for row in read_rows(found):
                     cells = {k: _json_or_text(v, text=name.endswith(".csv")) for k, v in row.items() if v not in (None, "")}
                     fields = describe(cells, str(_first(row, RUN_COLUMNS)[1]))
                     described[fields["id"]] = fields

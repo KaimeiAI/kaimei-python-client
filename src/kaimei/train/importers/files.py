@@ -34,6 +34,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
+from .._util import files_inside
 from . import Event, Importer, Item, Point, SourceRun, epoch_ms, flatten, number
 
 STEP_COLUMNS = ("step", "_step", "global_step", "iteration", "iter", "trainer/global_step")
@@ -255,27 +256,30 @@ class FilesImporter(Importer):
         )
 
     def _from_folder(self, folder: Path) -> Iterator[SourceRun]:
+        # Files of the folder itself, and links that stay inside it: a link out of it is never read.
+        found = dict(files_inside(folder, folder, recursive=False))
         described: Dict[str, Dict[str, Any]] = {}
         for name in ("runs.jsonl", "runs.csv", "runs.json"):
-            if (folder / name).is_file():
-                for row in read_rows(folder / name):
+            if name in found:
+                for row in read_rows(found[name]):
                     fields = run_fields(row, text=name.endswith(".csv"))
                     if fields["id"]:
                         described[fields["id"]] = fields
         events: Dict[str, List[Event]] = {}
-        if (folder / "events.jsonl").is_file():
-            for row in read_rows(folder / "events.jsonl"):
+        if "events.jsonl" in found:
+            for row in read_rows(found["events.jsonl"]):
                 run_id = str(_first(row, RUN_COLUMNS)[1])
                 payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
                 step = number(row.get("step"))
                 events.setdefault(run_id, []).append(
                     Event(str(row.get("kind") or "custom"), int(step or 0), dict(payload or {}), epoch_ms(row.get("time")))
                 )
-        shared = [folder / n for n in ("metrics.jsonl", "metrics.csv") if (folder / n).is_file()]
+        shared = [found[n] for n in ("metrics.jsonl", "metrics.csv") if n in found]
         per_run = {
-            p.stem: p
-            for p in sorted(folder.iterdir())
-            if p.is_file() and p.suffix.lower() in (".csv", ".jsonl") and p.stem not in ("runs", "metrics", "events")
+            os.path.splitext(name)[0]: path
+            for name, path in sorted(found.items())
+            if os.path.splitext(name)[1].lower() in (".csv", ".jsonl")
+            and os.path.splitext(name)[0] not in ("runs", "metrics", "events")
         }
         ids = list(dict.fromkeys([*described, *per_run]))
         for path in shared:

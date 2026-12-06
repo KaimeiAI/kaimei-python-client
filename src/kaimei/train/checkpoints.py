@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
 
-from ._util import atomic_write_json, json_safe, log, now_ms, read_json, warn_once
+from ._util import atomic_write_json, inside, json_safe, log, now_ms, read_json, warn_once
 from .journal import FILES_DIR, T_CHECKPOINT, T_PROBE_RESULTS, T_PROBE_SET, Record
 
 if TYPE_CHECKING:
@@ -81,14 +81,19 @@ def load_extraction(directory: Path, header: Mapping[str, Any]) -> Any:
     """The :class:`~kaimei.structure.Extraction` a checkpoint record points at, read back from the journal."""
     from ..structure import Extraction
 
-    saved = read_json(Path(directory) / str(header["structure"]))
+    # Only files inside the journal's folder (a journal handed over could name any file: see _util.inside).
+    spec_path = inside(directory, str(header["structure"]))
+    saved = read_json(spec_path) if spec_path is not None else None
     if not isinstance(saved, dict) or not isinstance(saved.get("spec"), dict):
         raise FileNotFoundError(f"checkpoint structure {header['structure']} is gone from {directory}")
     tensors: Dict[str, Any] = {}
     if header.get("tensors"):
         import numpy as np
 
-        with np.load(Path(directory) / str(header["tensors"]), allow_pickle=False) as packed:
+        tensors_path = inside(directory, str(header["tensors"]))
+        if tensors_path is None:
+            raise FileNotFoundError(f"checkpoint tensors {header['tensors']} are gone from {directory}")
+        with np.load(tensors_path, allow_pickle=False) as packed:
             for short, key in (saved.get("tensors") or {}).items():
                 tensors[str(key)] = packed[short]
     return Extraction(spec=saved["spec"], tensors=tensors)

@@ -14,7 +14,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 log = logging.getLogger("kaimei")
 
@@ -175,6 +175,134 @@ def read_json(path: Path) -> Any:
         except (OSError, ValueError):
             return None
     return None
+
+
+#: Links followed for one path at most (a loop of links ends here).
+_MAX_LINKS = 40
+
+
+def inside(root: Union[str, "os.PathLike[str]"], path: Union[str, "os.PathLike[str]"]) -> Optional[Path]:
+    """``path`` (absolute, or relative to ``root``) with its links followed, when it and every link on the way stay
+    inside ``root``; None otherwise, or when it doesn't exist.
+
+    For what a source names that isn't the user's to vouch for (an MLflow run's ``artifact_uri``, a file record in a
+    journal someone handed over, a link in a shared folder): nothing outside ``root`` is ever looked at. A path is
+    followed one part at a time, each link's target read without opening it, so a UNC path (``\\\\host\\share``,
+    which on Windows sends the user's credentials to that host when looked at) or a link out of the folder is refused
+    untouched. ``root`` is the folder the user named, links and all."""
+    from pathlib import PurePath
+
+    try:
+        base = Path(os.path.realpath(os.fspath(root)))
+        target = _pure(os.fspath(path))
+        if target.anchor:
+            # An absolute path names a place under the folder as given (links and all) or as it resolves.
+            for prefix in (PurePath(os.path.abspath(os.fspath(root))), base):
+                rest = _under(prefix, target)
+                if rest is not None:
+                    target = PurePath(*rest)
+                    break
+            else:
+                return None  # starts outside the folder: never looked at
+        return _follow(base, base, target, [0])
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _under(prefix: Any, path: Any) -> Optional[Tuple[str, ...]]:
+    """The parts of ``path`` after ``prefix``, when it starts with it (compared as the OS compares names)."""
+    own = [os.path.normcase(part) for part in prefix.parts]
+    if [os.path.normcase(part) for part in path.parts[: len(own)]] != own:
+        return None
+    return tuple(path.parts[len(own) :])
+
+
+def _pure(text: str) -> Any:
+    """A path as text, without the ``\\\\?\\`` prefix Windows gives a junction's target."""
+    from pathlib import PurePath
+
+    if text.startswith("\\\\?\\UNC\\"):
+        text = "\\\\" + text[8:]
+    elif text.startswith("\\\\?\\"):
+        text = text[4:]
+    return PurePath(text)
+
+
+def _follow(base: Path, at: Path, path: Any, hops: list) -> Optional[Path]:
+    """``path`` from ``at`` (a folder inside ``base`` with no link in it), one part at a time."""
+    if path.anchor:
+        rest = _under(base, path)  # a link's absolute target
+        if rest is None:
+            return None  # outside the folder: never looked at
+        at = base
+    else:
+        rest = path.parts
+    for part in rest:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if at == base:
+                return None
+            at = at.parent
+            continue
+        step = at / part
+        info = os.lstat(step)
+        if _is_link(info):
+            hops[0] += 1
+            if hops[0] > _MAX_LINKS:
+                return None
+            found = _follow(base, at, _pure(os.readlink(step)), hops)
+            if found is None:
+                return None
+            at = found
+        else:
+            at = step
+    return at
+
+
+def _is_link(info: os.stat_result) -> bool:
+    import stat
+
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    # Windows: a symbolic link, or a directory junction (which lstat reports as a directory).
+    tag = getattr(info, "st_reparse_tag", 0)
+    return bool(tag) and tag in (getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C), getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003))
+
+
+def files_inside(
+    root: Union[str, "os.PathLike[str]"], folder: Union[str, "os.PathLike[str]"], recursive: bool = True
+) -> List[Tuple[str, Path]]:
+    """Every file under ``folder`` (inside ``root``; only its own with ``recursive=False``), as ``(relative name with
+    "/", path)`` sorted by name: links are followed only when they stay inside ``root`` (see :func:`inside`), and a
+    linked folder is not descended into."""
+    start = inside(root, folder)
+    if start is None or not start.is_dir():
+        return []
+    out: List[Tuple[str, Path]] = []
+    pending = [(start, "")]
+    while pending:
+        current, prefix = pending.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        for entry in entries:
+            name = f"{prefix}{entry.name}"
+            try:
+                info = os.lstat(entry.path)
+            except OSError:
+                continue
+            if _is_link(info):
+                target = inside(root, entry.path)
+                if target is not None and target.is_file():
+                    out.append((name, target))
+            elif entry.is_dir(follow_symlinks=False):
+                if recursive:
+                    pending.append((Path(entry.path), f"{name}/"))
+            elif entry.is_file(follow_symlinks=False):
+                out.append((name, Path(entry.path)))
+    return sorted(out)
 
 
 def journal_root(directory: Union[str, "os.PathLike[str]", None] = None) -> Path:
@@ -403,8 +531,10 @@ __all__ = [
     "dashboard_url",
     "default_goal",
     "dumps",
+    "files_inside",
     "from_wire",
     "holder_alive",
+    "inside",
     "iso",
     "journal_root",
     "json_safe",

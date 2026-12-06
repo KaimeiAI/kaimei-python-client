@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
-from .._util import atomic_write_json, log, read_json
+from .._util import atomic_write_json, inside, log, read_json
 from .._values import BINS, QUANTILES
 from . import Distribution, File, Importer, Point, SourceRun
 
@@ -365,7 +365,8 @@ def histogram_distribution(histo: Dict[str, Any]) -> Tuple[List[float], Any]:
 def event_dirs(root: Path) -> List[Tuple[Path, List[Path]]]:
     found = []
     for folder, _dirs, names in os.walk(root):
-        files = sorted(Path(folder) / n for n in names if n.startswith(EVENT_PREFIX))
+        # A link out of the log directory (or a junction os.walk went down) is never read: see _util.inside.
+        files = sorted(Path(folder) / n for n in names if n.startswith(EVENT_PREFIX) and inside(root, Path(folder) / n))
         if files:
             found.append((Path(folder), files))
     return sorted(found)

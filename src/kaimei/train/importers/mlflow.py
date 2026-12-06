@@ -2,7 +2,9 @@
 
 A local ``mlruns`` folder (MLflow's file store) is read directly, with no MLflow installed: experiments, runs,
 params, tags, the full history of every metric (``metrics/<key>``: ``timestamp value step`` lines) and the
-artifacts (files up to 16 MB are copied, larger ones listed). A tracking server is read through its REST API
+artifacts (files up to 16 MB are copied, larger ones listed). Only what lies inside the folder is read: an
+``artifact_uri`` elsewhere (or on another host), and links out of the folder, are left alone, so a shared folder
+can't have your own files uploaded. A tracking server is read through its REST API
 (``/api/2.0/mlflow/...``) with ``MLFLOW_TRACKING_TOKEN`` or ``MLFLOW_TRACKING_USERNAME``/``PASSWORD``: the same,
 with artifacts listed. MLflow's system metrics (``system/cpu_utilization_percentage``, ...) land under Kaimei's
 ``system/`` names. Runs still running are left for a later import; deleted ones are not imported. Each experiment
@@ -18,7 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import unquote, urlparse
 
-from .._util import log
+from .._util import files_inside, inside, log
 from . import (
     File,
     Importer,
@@ -72,37 +74,53 @@ def _system(key: str) -> str:
     return system_key(key) if key.startswith("system/") else key
 
 
-def _files_under(folder: Path) -> Iterator[Tuple[str, Path]]:
-    for path in sorted(folder.rglob("*")):
-        if path.is_file():
-            yield path.relative_to(folder).as_posix(), path
+def _files_under(root: Path, folder: Path) -> Iterator[Tuple[str, Path]]:
+    """Files under ``folder``, never through a link out of the mlruns folder ``root``."""
+    yield from files_inside(root, folder)
 
 
-def _artifact_dir(meta: Dict[str, Any], run_dir: Path) -> Optional[Path]:
+def _artifact_dir(meta: Dict[str, Any], run_dir: Path, root: Path) -> Optional[Path]:
+    """The run's artifacts: where its ``artifact_uri`` says when that is inside the mlruns folder ``root``, else its
+    own ``artifacts`` folder. A URI elsewhere (``file:///home/you``, ``file://host/share``, a UNC path) is never
+    looked at: a shared folder could otherwise have your own files read and uploaded, and on Windows looking at
+    ``\host\share`` sends your credentials to that host."""
     uri = str(meta.get("artifact_uri") or "")
     if uri.startswith("file:"):
         parsed = urlparse(uri)
         path = unquote(parsed.path)
         if os.name == "nt" and path[:1] == "/" and path[2:3] == ":":
             path = path[1:]
-        candidate = Path(path)
-        if candidate.is_dir():
+        candidate = inside(root, path) if parsed.netloc in ("", "localhost") and path else None
+        if candidate is not None and candidate.is_dir():
             return candidate
-    local = run_dir / "artifacts"
-    return local if local.is_dir() else None
+    local = inside(root, run_dir / "artifacts")
+    return local if local is not None and local.is_dir() else None
 
 
-def _read_tree(folder: Path) -> Dict[str, str]:
+def _read_tree(root: Path, folder: Path) -> Dict[str, str]:
     """``params/`` or ``tags/``: one file per key (keys with ``/`` are folders)."""
     out: Dict[str, str] = {}
-    if not folder.is_dir():
-        return out
-    for name, path in _files_under(folder):
+    for name, path in _files_under(root, folder):
         try:
             out[name] = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
     return out
+
+
+def _folders(root: Path, folder: Path) -> List[Path]:
+    """The folders in ``folder`` with a ``meta.yaml`` (experiments, or runs), links out of ``root`` left out."""
+    found = []
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return []
+    for name in names:
+        child = inside(root, folder / name)
+        meta = inside(root, folder / name / "meta.yaml")
+        if child is not None and child.is_dir() and meta is not None and meta.is_file():
+            found.append(folder / name)
+    return found
 
 
 class MlflowImporter(Importer):
@@ -149,7 +167,7 @@ class MlflowImporter(Importer):
     # --- a local mlruns folder ------------------------------------------------------------------------------------
 
     def _local_runs(self) -> Iterator[SourceRun]:
-        for experiment in sorted(p for p in self.root.iterdir() if p.is_dir() and (p / "meta.yaml").is_file()):
+        for experiment in _folders(self.root, self.root):
             meta = read_meta(experiment / "meta.yaml")
             if meta.get("lifecycle_stage") == "deleted":
                 continue
@@ -157,7 +175,7 @@ class MlflowImporter(Importer):
             name = meta.get("name")
             if not self._keep(experiment_id, name):
                 continue
-            for run_dir in sorted(p for p in experiment.iterdir() if p.is_dir() and (p / "meta.yaml").is_file()):
+            for run_dir in _folders(self.root, experiment):
                 made = self._local_run(run_dir, experiment_id, name)
                 if made is not None:
                     yield made
@@ -167,19 +185,17 @@ class MlflowImporter(Importer):
         if meta.get("lifecycle_stage") == "deleted":
             return None
         run_id = str(meta.get("run_id") or meta.get("run_uuid") or run_dir.name)
-        params = _read_tree(run_dir / "params")
-        tags = _read_tree(run_dir / "tags")
+        params = _read_tree(self.root, run_dir / "params")
+        tags = _read_tree(self.root, run_dir / "tags")
         status = STATUS.get(str(meta.get("status")), "finished")
-        artifacts = _artifact_dir(meta, run_dir)
+        artifacts = _artifact_dir(meta, run_dir, self.root)
 
         def items() -> Iterator[Item]:
-            metrics = run_dir / "metrics"
-            if metrics.is_dir():
-                for key, path in _files_under(metrics):
-                    yield from _metric_lines(_system(key), path)
+            for key, path in _files_under(self.root, run_dir / "metrics"):
+                yield from _metric_lines(_system(key), path)
             if artifacts is not None:
                 listed: List[Dict[str, Any]] = []
-                for name, path in _files_under(artifacts):
+                for name, path in _files_under(self.root, artifacts):
                     size = path.stat().st_size
                     listed.append({"path": name, "size": size})
                     if size <= COPY_BYTES:
