@@ -18,8 +18,10 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 log = logging.getLogger("kaimei")
 
-#: Where the dashboard lives; ``KAIMEI_DASHBOARD_URL`` points the printed run links elsewhere.
+#: Where the dashboard of Kaimei's own API lives; ``KAIMEI_DASHBOARD_URL`` points the printed run links elsewhere.
 DASHBOARD_URL = "https://dashboard.kaimei.ai"
+#: Kaimei's API hosts, and their dashboards. Any other host (a local or self-hosted API) has no known dashboard.
+DASHBOARDS = {"api.kaimei.ai": DASHBOARD_URL}
 #: The journal root when neither ``dir=`` nor ``KAIMEI_DIR`` says otherwise.
 DEFAULT_DIR = "kaimei-runs"
 
@@ -311,12 +313,41 @@ def journal_root(directory: Union[str, "os.PathLike[str]", None] = None) -> Path
     return Path(chosen).expanduser()
 
 
-def dashboard_url() -> str:
-    return os.environ.get("KAIMEI_DASHBOARD_URL", DASHBOARD_URL).rstrip("/")
+def dashboard_url(base_url: Optional[str] = None) -> Optional[str]:
+    """The dashboard of the API at ``base_url`` (Kaimei's when not given): ``KAIMEI_DASHBOARD_URL`` when set, else
+    the one Kaimei's own API host has; None for any other host, whose dashboard can't be known (a link to Kaimei's
+    would be wrong)."""
+    explicit = os.environ.get("KAIMEI_DASHBOARD_URL")
+    if explicit:
+        return explicit.rstrip("/")
+    if not base_url:
+        return DASHBOARD_URL
+    from urllib.parse import urlparse
+
+    try:
+        host = (urlparse(base_url).hostname or "").lower()
+    except ValueError:
+        return None
+    return DASHBOARDS.get(host)
 
 
-def run_url(run_id: str) -> str:
-    return f"{dashboard_url()}/training/{run_id}"
+def run_url(run_id: str, base_url: Optional[str] = None) -> Optional[str]:
+    """A run's page in the dashboard of the API at ``base_url``, or None when that dashboard isn't known."""
+    dashboard = dashboard_url(base_url)
+    return f"{dashboard}/training/{run_id}" if dashboard else None
+
+
+def api_base_url(base_url: Optional[str] = None, client: Any = None) -> str:
+    """The API a run reports to, found as :class:`kaimei.Kaimei` finds it: ``client``'s, ``base_url``,
+    ``KAIMEI_BASE_URL``, what ``kaimei login`` stored, else Kaimei's."""
+    if client is not None and getattr(client, "base_url", None):
+        return str(client.base_url).rstrip("/")
+    if base_url or os.environ.get("KAIMEI_BASE_URL"):
+        return str(base_url or os.environ.get("KAIMEI_BASE_URL")).rstrip("/")
+    from .._credentials import stored
+    from .._http import DEFAULT_BASE_URL
+
+    return str(stored().get("base_url") or DEFAULT_BASE_URL).rstrip("/")
 
 
 class FileLock:
@@ -516,6 +547,7 @@ def warn_once(key: str, message: str, *args: Any, **kwargs: Any) -> None:
 
 
 __all__ = [
+    "DASHBOARDS",
     "DASHBOARD_URL",
     "DEFAULT_DIR",
     "DETAIL_LEVELS",
@@ -527,6 +559,7 @@ __all__ = [
     "RUN_STATUSES",
     "SEVERITIES",
     "SYNC_MODES",
+    "api_base_url",
     "atomic_write_json",
     "dashboard_url",
     "default_goal",

@@ -47,6 +47,7 @@ from ._util import (
     SEVERITIES,
     SYNC_MODES,
     FileLock,
+    api_base_url,
     default_goal,
     iso,
     journal_root,
@@ -285,6 +286,8 @@ class Run(Listener):
         self._stderr = _console.original_stderr()
         self.sync = sync
         self.detail = detail
+        #: The level Kaimei has for the run (init's, or a more detailed one a watch asked for since).
+        self._detail_said: str = detail or "standard"
         self.source = source
         self.rank, self.world_size = _distributed(rank, world_size)
         self._log_rank = self.rank == 0 or all_ranks
@@ -406,6 +409,8 @@ class Run(Listener):
 
         self._uploader: Optional[Uploader] = None
         self._no_key = False
+        #: The API this run reports to (its dashboard link comes from it).
+        self._api = api_base_url(base_url, client)
         if sync != "offline":
             self._start_uploads(client, api_key, base_url, init_timeout)
 
@@ -481,12 +486,14 @@ class Run(Listener):
 
     def _announce(self) -> None:
         label = self._name or self.id
+        # A link only to a dashboard known to show this API's runs (KAIMEI_DASHBOARD_URL names one for any other).
+        where = self.url or f"{self._api} (its page is /training/{self.id} in that API's dashboard)"
         if self.sync == "offline" or self._no_key:
             self._say(f"run {label} is recorded offline in {self.dir}. Upload it with: kaimei sync \"{self.dir}\"")
         elif self.sync == "after":
-            self._say(f"run {label} uploads when it ends: {self.url}")
+            self._say(f"run {label} uploads when it ends: {where}")
         else:
-            self._say(f"run {label}: {self.url}")
+            self._say(f"run {label}: {where}")
 
     def _say(self, message: str) -> None:
         if self._quiet:
@@ -534,8 +541,10 @@ class Run(Listener):
         self._patch({"name": self._name})
 
     @property
-    def url(self) -> str:
-        return run_url(self.id)
+    def url(self) -> Optional[str]:
+        """The run's page in the dashboard, or None when the dashboard of the API it reports to isn't known (a local
+        or self-hosted API without ``KAIMEI_DASHBOARD_URL``)."""
+        return run_url(self.id, self._api)
 
     @property
     def step(self) -> int:
@@ -824,6 +833,10 @@ class Run(Listener):
         from .capture import internals
 
         internals.level(detail)  # a wrong level is the caller's to hear about
+        if detail is not None and DETAIL_LEVELS.index(detail) > DETAIL_LEVELS.index(self._detail_said):
+            # The run's level in Kaimei is its most detailed capture's, as init's detail= would have said it.
+            self._detail_said = detail
+            self._patch({"detail": detail})
         try:
             return internals.start(self, model, optimizer, detail=detail, layers=layers, **options)
         except Exception:  # noqa: BLE001

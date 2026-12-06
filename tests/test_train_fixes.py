@@ -766,3 +766,45 @@ def test_gzip_routes() -> None:
     for method, path in (("POST", "/v1/runs"), ("PATCH", "/v1/runs/run_abc"), ("POST", "/v1/runs/run_abc/finish"),
                          ("POST", "/v1/runs/run_abc/heartbeat"), ("POST", "/v1/runs/run_abc/files"), ("GET", "/v1/runs/run_abc/records")):
         assert U.gzip_route(method, path) is None, path
+
+
+# --- the run's link follows the API it reports to ------------------------------------------------------------------
+
+
+def test_a_run_links_to_the_dashboard_of_the_api_it_reports_to(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
+    """A run on a local or self-hosted API printed a link to Kaimei's production dashboard."""
+    from kaimei.train import run as run_module
+
+    monkeypatch.setattr(run_module._console, "original_stderr", lambda: __import__("sys").stderr)
+    from _train_fake import BASE
+
+    loud = dict(OPTIONS, quiet=False)
+    monkeypatch.delenv("KAIMEI_DASHBOARD_URL", raising=False)
+    local = kaimei.init(project="p", dir=tmp_path, client=FakeKaimei().client(), **loud)  # a local API
+    said = capsys.readouterr().err
+    assert local.url is None and "kaimei.ai" not in said
+    assert BASE in said and f"/training/{local.id}" in said
+    local.finish()
+    monkeypatch.setenv("KAIMEI_BASE_URL", "http://127.0.0.1:8001")
+    assert kaimei.init(project="p", dir=tmp_path, sync="offline", **OPTIONS).url is None
+    kaimei.finish()
+    production = kaimei.init(project="p", dir=tmp_path, sync="offline", base_url="https://api.kaimei.ai", **OPTIONS)
+    assert production.url == f"https://dashboard.kaimei.ai/training/{production.id}"
+    production.finish()
+    monkeypatch.setenv("KAIMEI_DASHBOARD_URL", "http://localhost:5173/")
+    named = kaimei.init(project="p", dir=tmp_path, sync="offline", **OPTIONS)
+    assert named.url == f"http://localhost:5173/training/{named.id}"
+    named.finish()
+
+
+def test_a_watch_at_a_more_detailed_level_tells_kaimei(tmp_path: Path) -> None:
+    """run.watch(..., detail="full") after init left the run's detail at "standard" in Kaimei."""
+    torch = pytest.importorskip("torch")
+    fake = FakeKaimei()
+    run = kaimei.init(project="p", client=fake.client(), dir=tmp_path, **OPTIONS)
+    run.watch(torch.nn.Linear(2, 1), detail="full")
+    run.watch(torch.nn.Linear(2, 1), detail="metrics")  # less detailed: the run's level stays full
+    run.finish()
+    stored = fake.runs[run.id]
+    assert stored["create"]["detail"] == "standard"
+    assert [p["detail"] for p in stored["patches"] if "detail" in p] == ["full"]
