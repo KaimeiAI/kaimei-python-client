@@ -3,9 +3,9 @@
 The API runs all 30 detectors on every run. The five that may need to act at once also run here, so
 ``run.policy(stop_on=...)`` can stop a run with no network at all: ``non_finite`` (NaN or infinity in a loss or
 the gradient norm), ``divergence``, ``loss_spike``, ``exploding_gradients`` and ``loss_scale_collapse``. Their code
-is :mod:`kaimei.train.health._detectors`, a standard-library module with the interface of the API's
-``services/training/health/detectors.py`` (``RunData``, ``Series``, ``evaluate``), so a byte-for-byte copy of that
-file replaces it; this module is the hook that drives it.
+is :mod:`kaimei.train.health._detectors`, a byte-for-byte copy of the API's standard-library
+``services/training/health/detectors.py`` (keep it so: copy the file again when the API's changes); this module
+is the hook that drives it, with ``evaluate(data, "normal", detectors=CLIENT_DETECTORS)``.
 
 The hook keeps the history of the series those detectors read (losses, gradient norms, the loss scale and skipped
 steps; the most recent 100,000 points of each), evaluates it as new points arrive (at once for a non-finite value;
@@ -50,6 +50,7 @@ class Health:
 
     def __init__(self, detectors: Optional[Sequence[str]] = None, meta: Optional[Dict[str, Any]] = None) -> None:
         self.detectors = tuple(detectors) if detectors is not None else MIRRORED
+        self.sensitivity = "normal"
         self.meta = dict(meta or {})
         self.series: Dict[str, Tuple["array[int]", "array[float]"]] = {}
         self.seen: Dict[Tuple[str, Optional[str], Optional[int]], Tuple[str, bool]] = {}
@@ -99,7 +100,7 @@ class Health:
                     for key, (steps, values) in self.series.items()
                 },
             )
-            report = _detectors.evaluate(data, detectors=self.detectors)
+            report = _detectors.evaluate(data, self.sensitivity, detectors=self.detectors, overrides=None)
         except Exception:  # noqa: BLE001
             self.failures += 1
             return []

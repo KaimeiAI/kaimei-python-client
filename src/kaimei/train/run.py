@@ -905,7 +905,9 @@ class Run(Listener):
         others arrive from Kaimei. ``checkpoint_on_stop=True`` also takes a checkpoint (``upload="auto"``) of the
         watched or last checkpointed model when the run is asked to stop, from the dashboard or by a finding."""
         names = [stop_on] if isinstance(stop_on, str) else list(stop_on or [])
-        unknown = sorted(set(names) - set(DETECTOR_IDS) - {"custom", "*"})
+        # Besides the checks: "custom" (run.alert's findings) and "metric_alert" (an alert rule's metric condition,
+        # found by Kaimei).
+        unknown = sorted(set(names) - set(DETECTOR_IDS) - {"custom", "metric_alert", "*"})
         if unknown:
             warn_once(
                 f"policy:{','.join(unknown)}",

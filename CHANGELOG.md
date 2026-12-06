@@ -33,9 +33,9 @@ training routes (`/v1/runs`); against an older one a run says so once and keeps 
   CatBoost, scikit-learn (one run per `*SearchCV` candidate), scipy.optimize (`run.scipy_callback()`), Optuna (one
   run per trial), Stable-Baselines3 and TensorBoard writers; each stops its loop when the run is asked to stop.
 - **Client-side health checks** `non_finite`, `divergence`, `loss_spike`, `exploding_gradients` and
-  `loss_scale_collapse` on the journal thread (a non-finite value within milliseconds), behind the interface of the
-  API's detectors module (`RunData`, `Series`, `evaluate`) so its byte-for-byte copy replaces the client's own;
-  no check but `non_finite` fires in a run's first 200 steps. `run.policy(stop_on=[...], checkpoint_on_stop=)` stops
+  `loss_scale_collapse` on the journal thread (a non-finite value within milliseconds), from a byte-for-byte copy
+  of the API's detectors module (`kaimei.train.health._detectors`); no check but `non_finite` fires in a run's
+  first 200 steps (or 2% of its steps). `run.policy(stop_on=[...], checkpoint_on_stop=)` stops
   the run offline (unknown detector names warn); `run.on_finding` hears the client's findings and Kaimei's; every
   adapter stops its loop on such a stop.
 - **Checkpoints**: `run.checkpoint(model, label=None, upload="auto", step=None)` records the step's metrics and a
