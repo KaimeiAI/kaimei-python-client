@@ -60,7 +60,8 @@ For a self-hosted or local Kaimei API, pass its address:
 client = Kaimei(api_key="km_test_...", base_url="http://localhost:8000")
 ```
 
-`KAIMEI_API_KEY` and `KAIMEI_BASE_URL` are read from the environment when arguments are omitted.
+`KAIMEI_API_KEY` and `KAIMEI_BASE_URL` are read from the environment when arguments are omitted, and failing
+those, the key `kaimei login` stored.
 
 Create an API key in the [dashboard](https://dashboard.kaimei.ai) (session login). Keys cannot create other keys.
 
@@ -821,6 +822,104 @@ People who review decisions and build nothing can be given the `reviewer` role
 (`client.organization.invite(email=..., role="reviewer")`): they read everything, can explain a logged decision
 and save its record, draft and approve reason tables, and change nothing else.
 
+## Training monitoring
+
+Kaimei Training follows a model while it trains: curves, config, environment, console and hardware load, live in
+the dashboard, with health checks on every run. Two lines give any Python training loop live tracking:
+
+```python
+import kaimei
+
+run = kaimei.init(project="credit-risk", config={"lr": 3e-4, "batch_size": 256})
+kaimei.autolog()                       # hooks every supported framework that is (or later gets) imported
+
+for epoch in range(30):
+    for batch in loader:
+        loss = train_step(batch)
+        run.log({"train/loss": loss})  # a GPU tensor is fine: it is read on a background thread, never here
+    run.log({"val/loss": val_loss, "val/auc": val_auc}, epoch=epoch)
+    if run.stop_requested:             # Stop pressed in the dashboard, or a finding in run.policy(stop_on=...)
+        break
+run.finish(model="credit-risk")        # optional: links the run to a registered model
+```
+
+`kaimei.init` is also a context manager: a block that raises marks the run `failed`, with the exception's type,
+message and last traceback lines. A run still open when the program exits is finished for you (`failed` if the
+program died of an exception). Nothing here raises into training or waits on the network: `log` only appends to a
+buffer, a background thread writes it to a local journal every second, and another uploads it.
+
+**What `log` takes.** Python and NumPy numbers; one-value tensors from PyTorch, JAX and TensorFlow (read off the
+training thread, so no device sync); arrays and multi-value tensors, which become distributions (9 quantiles and a
+64-bin histogram); `kaimei.Image`, `kaimei.Text` and `kaimei.Table`, which become run files; nested dicts, as
+`outer/inner` keys. Without `step=`, an adapter's optimizer step is used; with none, each call takes the next step,
+as in W&B (`commit=False` adds to the current one). `epoch=` also records `axis/epoch`.
+
+**Other run calls.** `run.config` (dict-like; text under secret-looking keys such as `api_key`, `token` or
+`password` is masked before it leaves the machine), `run.summary`, `run.tags`, `run.notes`, `run.define(key,
+goal="max")`, `run.event(kind, **payload)`, `run.note(text)`, `run.alert(title, text, severity="high")` (a
+finding of your own), `run.dataset(name, fingerprint)`, `run.watch(model)` (the module tree: names, types and
+shapes, never weights), `run.on_finding(callback)` and `run.policy(stop_on=["non_finite"])`, which stops the run
+when such a finding arrives, even offline. `kaimei.log`, `kaimei.finish` and `kaimei.run` act on the current run.
+
+### Sync modes
+
+| `sync=` | During training | When the run reaches Kaimei | If the process dies |
+| --- | --- | --- | --- |
+| `"live"` (default) | Journal on disk; a background thread uploads every 2 seconds or 1,000 points; a heartbeat every 30 seconds | Within seconds | Already uploaded; Kaimei marks it crashed after 5 missed heartbeats; `kaimei sync` sends any tail |
+| `"after"` | Journal only; one request at start reserves the run id | At `finish()` or exit, with a progress bar | `kaimei sync` uploads the journal |
+| `"offline"` | Journal only; no network at all | When you run `kaimei sync` | Nothing is lost |
+
+Every mode writes the same journal first: `./kaimei-runs/<run id>/` (or `dir=`, or `KAIMEI_DIR`), append-only,
+checksummed, flushed every second, so a crash loses at most a second and a live run that loses its network keeps
+training and catches up. Batches carry their writer's sequence number, so a batch sent twice is stored once. A quota
+refusal or a rate limit is said once; the journal keeps everything and the upload resumes when there is room.
+
+### What is captured with no code
+
+Python, OS, CPU and GPU models, installed packages, git commit, branch, remote (without credentials) and a dirty
+flag (the diff only with `code="diff"`), the command line with secret-looking values masked, and console output
+with common token formats scrubbed (`console=False` turns it off). Environment variables are never read. Hardware
+load comes every 10 seconds as `system/cpu_percent`, `system/memory_percent` and, through NVML,
+`system/gpu<i>/util`, `memory_percent`, `temp_c` and `power_w` (`pip install "kaimei[train]"` adds `psutil` and
+`nvidia-ml-py`). Each of these has a switch on `kaimei.init`: `environment=`, `code=`, `argv=`, `console=`,
+`hardware=`.
+
+### Frameworks
+
+`kaimei.autolog()` hooks each of these; the classes also work on their own. While a run is open everything goes to
+it; a framework with a clear start and end that trains with no run open gets a run of its own.
+
+| Framework | Hook | Logged with no code |
+| --- | --- | --- |
+| PyTorch, plain loops | global optimizer step hooks; `Tensor.backward`; `clip_grad_norm_`; `GradScaler` | steps, `train/loss`, `opt/lr` per group, `opt/momentum`, `opt/grad_norm`, `opt/clipped`, `opt/loss_scale`, `opt/skipped`, `perf/steps_per_sec` |
+| PyTorch Lightning | `kaimei.train.adapters.lightning`: `KaimeiLogger`, `KaimeiCallback` | everything Lightning logs, hyperparameters, learning rates, epochs, validation, checkpoints, module tree |
+| Hugging Face Transformers (TRL, PEFT, sentence-transformers) | `kaimei.train.adapters.transformers.KaimeiCallback` | `train/loss`, `opt/lr`, `opt/grad_norm`, `eval/*`, training arguments and model config, checkpoints |
+| Accelerate | `kaimei.train.adapters.accelerate.KaimeiTracker` for `log_with=` | whatever is sent to the tracker |
+| Keras 3 and tf.keras | `kaimei.train.adapters.keras.KaimeiCallback` | batch and epoch logs, `val/*`, `opt/lr`, module tree |
+| XGBoost, LightGBM, CatBoost | their callbacks, in `kaimei.train.adapters.xgboost`, `.lightgbm`, `.catboost` | every evaluation set's metrics per round; `tree/gain`, `tree/depth`, `tree/leaves`, `tree/round_time` |
+| scikit-learn | wrapped `fit` and `partial_fit` | parameters, fit time, `loss_curve_`, `validation_scores_`, boosting scores; `*SearchCV`: one run per candidate, grouped |
+| scipy.optimize | `callback=run.scipy_callback()` | objective, gradient norm, step size per iteration |
+| Optuna | `Study.optimize` | one run per trial, grouped by study; `trial.report` as `objective` |
+| Stable-Baselines3 | `kaimei.train.adapters.sb3.KaimeiCallback` | everything SB3 records (returns, losses, entropy, KL, fps) at each step count |
+| TensorBoard | `SummaryWriter` (PyTorch, tensorboardX) and `tf.summary` mirrored | scalars, histograms, text, images, hyperparameters |
+
+Each adapter stops its framework's loop cleanly when the run is asked to stop (Lightning's `should_stop`, the
+trainer's `should_training_stop`, Keras's `stop_training`, a boosting callback's early stop). A plain loop checks
+`run.stop_requested`.
+
+### The `kaimei` command
+
+```bash
+kaimei login                                  # store an API key for this machine (KAIMEI_API_KEY still wins)
+kaimei sync [DIR | RUN ...]                   # upload offline runs, and whatever a crash left behind
+kaimei runs ls [--local]                      # runs in Kaimei, or the journals on this machine
+kaimei export RUN --format parquet            # a run as JSON Lines, CSV or Parquet (pyarrow), from Kaimei or its journal
+kaimei gc [--dry-run]                         # delete journals Kaimei already holds in full
+kaimei tensorboard --follow ./runs            # mirror TensorBoard event files live, one run per subdirectory
+```
+
+`client.runs` lists, reads, updates, stops, deletes and exports runs from code that already holds a client.
+
 ## Resources
 
 | Attribute | Endpoints |
@@ -838,6 +937,7 @@ and save its record, draft and approve reason tables, and change nothing else.
 | `client.organizations` | `/v1/organizations` (your organizations, joining by domain, `join-domain/confirm`) |
 | `client.invitations` | `/v1/invitations` (invitations sent to you) |
 | `client.projects` | `/v1/projects` (`include="summary"`, `overview(project)`) |
+| `client.runs` | `/v1/runs` (training runs: `list`, `get`, `update`, `stop`, `delete`, `export`, `series`, `points`) |
 | `client.health()` | `/health` |
 
 Errors raise `kaimei.KaimeiError` subclasses (`AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `RateLimitError`, …) and expose `.code`, `.type`, `.status_code`, `.request_id` (quote it when asking for help) and `.retry_after` (seconds the API asked you to wait, when it said). `PermissionError` remains an alias of `PermissionDeniedError`.

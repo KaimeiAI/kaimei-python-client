@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased
+
+Kaimei Training, phase 1 and 2 of the client: live monitoring of model training. Needs a Kaimei API with the
+training routes (`/v1/runs`); against an older one a run says so once and keeps its local journal for
+`kaimei sync` later. `import kaimei` stays as light as before: none of this loads until it is used.
+
+### Added
+
+- **`kaimei.init(...)` → `Run`**, also a context manager (a block that raises marks the run `failed`, with the
+  exception's type, message and last traceback lines), with `kaimei.log`, `kaimei.finish`, `kaimei.run` (the current
+  run) and `kaimei.autolog()`. `run.log(dict, step=, epoch=, commit=)` takes Python and NumPy numbers, one-value
+  PyTorch, JAX and TensorFlow tensors (kept as references and read on a background thread, never with `.item()` on
+  the training thread), arrays (9 quantiles and a 64-bin histogram), and `kaimei.Image`, `Text` and `Table` (run
+  files). Also `define`, `event`, `note`, `alert`, `config` (secret-looking keys masked; changes sent as updates),
+  `summary`, `tags`, `notes`, `dataset(name, fingerprint)`, `watch(model)` (module tree), `checkpoint` (the
+  timeline event; uploads come later), `stop_requested`, `on_finding(callback)`, `policy(stop_on=[...])` and
+  `finish(status=, model=)`.
+- **A local journal** under `./kaimei-runs/<run id>/` (`dir=`, `KAIMEI_DIR`): append-only, length-prefixed,
+  checksummed records with columns packed by the standard library, flushed every second. A torn or corrupt record is
+  skipped on reading, so a journal survives `kill -9`.
+- **An uploader** on a background thread: batches of at most 1,000 points every 2 seconds, one in flight per writer,
+  each numbered and saved before it is sent so a resend after a timeout or crash is stored once; heartbeats every 30
+  seconds; the stop flag and findings read from every answer. Outages, 429s, 500s and quota refusals are said once,
+  backed off and caught up; training never sees an exception and never waits.
+- **Three sync modes**: `sync="live"` (default), `"after"` (one request at start, the upload with a progress bar at
+  the end) and `"offline"` (no network until `kaimei sync`). Runs still open at exit are finished.
+- **Captured with no code**: Python, OS, CPU and GPU models, packages, git commit, branch, remote (no credentials)
+  and dirty flag (`code="diff"` adds the diff), the command line with secrets masked, console output with tokens
+  scrubbed, hardware load every 10 seconds (`psutil`, NVML; `pip install "kaimei[train]"`), and module trees of
+  PyTorch, Keras and scikit-learn MLP models.
+- **Adapters** for PyTorch loops, Lightning, Hugging Face Transformers, Accelerate, Keras, XGBoost, LightGBM,
+  CatBoost, scikit-learn (one run per `*SearchCV` candidate), scipy.optimize (`run.scipy_callback()`), Optuna (one
+  run per trial), Stable-Baselines3 and TensorBoard writers; each stops its loop when the run is asked to stop.
+- **Client-side health check** `non_finite` (NaN or infinity in a loss or the gradient norm), the hook for the
+  mirrored detectors to come (`kaimei.train.health`).
+- **The `kaimei` command**: `login`, `sync`, `runs ls [--local]`, `export --format jsonl|csv|parquet`, `gc` and
+  `tensorboard [--follow]`.
+- `client.runs`: `list`, `iterate`, `get`, `update`, `stop`, `delete`, `export`, `series`, `points`, `events`,
+  `logs`, `findings`, `compare`.
+
+### Changed
+
+- `Kaimei()` with no key given and no `KAIMEI_API_KEY` uses the key `kaimei login` stored
+  (`~/.kaimei/credentials.json`, or `KAIMEI_CONFIG_DIR`).
+
 ## 0.21.0 — 2026-12-06
 
 For Kaimei API 1.12.0, whose lists, totals and histories stay fast at hundreds of millions of predictions.
@@ -9,6 +54,7 @@ For Kaimei API 1.12.0, whose lists, totals and histories stay fast at hundreds o
 - A list shown in a notebook says "10,000+" when the API counted only that far (`page.total_capped`, which every
   page now documents). Against an older API, `total_capped` is absent and nothing changes.
 - `decisions.list(q=...)` documents that API 1.12.0 matches ids that start with the text.
+
 
 ## 0.20.0 — 2026-12-05
 
