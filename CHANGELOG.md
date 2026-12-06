@@ -65,8 +65,8 @@ training routes (`/v1/runs`); against an older one a run says so once and keeps 
   `tensorboard [--follow]`.
 - **Per-layer internals** (phase 4) at `detail="standard"` and up, from `run.watch(model, optimizer, layers=,
   detail=)` and, under `kaimei.autolog()`, the PyTorch (a plain loop's optimizer is matched to its module),
-  Lightning, Hugging Face and Keras adapters: gradient and weight norms, update ratios (`update="estimate"` reads
-  SGD, Adam or AdamW state instead of copying the weights), zero and non-finite shares as `layers/<measure>`
+  Lightning, Hugging Face and Keras adapters: gradient and weight norms, update ratios (read from SGD, Adam or
+  AdamW state; `update="exact"` copies the weights instead), zero and non-finite shares as `layers/<measure>`
   matrices; at `"full"` distributions (`dist/grad|weight|update|act/<tensor>`), activations, attention entropy,
   optimizer state, loss scale and batch-norm drift; at `"max"` per-example losses (`train/example_loss`, hardest
   examples as `hardest_examples` events, named by `run.batch_ids`) and the gradient noise scale. Every 10 steps to
@@ -95,6 +95,44 @@ training routes (`/v1/runs`); against an older one a run says so once and keeps 
 
 - `Kaimei()` with no key given and no `KAIMEI_API_KEY` uses the key `kaimei login` stored
   (`~/.kaimei/credentials.json`, or `KAIMEI_CONFIG_DIR`).
+
+### Fixed
+
+- **FSDP and ZeRO-3 jobs could hang**: a sharded capture's all-reduce was issued by rank 0 alone when only rank 0
+  watched the model (the Hugging Face and Lightning adapters), or by some ranks only when their governors or a
+  failure parted their schedules. The ranks now agree at the first capture, through the job's store, whether
+  every rank watches the model (if not, rank 0 records its own shards, with no collective, and says so); captures
+  follow the step alone; and each capture's all-reduce carries every rank's verdict and governor vote, so all ranks
+  stop, slow down or speed up together. The adapters take part on every rank.
+- One refused value no longer loses its batch: refused parts are left out by series key (or content), never by
+  index; a refused key is remembered for later batches; a refusal that names nothing halves the batch until only
+  its one record stays behind.
+- Update ratios copy no weights by default (that was a copy of every updated weight before each capture step,
+  memory the size of the model). They are read from SGD, Adam and AdamW state; `update="exact"` is the opt-in for
+  other optimizers. The SGD estimate is exact with weight decay.
+- scikit-learn under autolog: git is read once per process, `finish(wait=False)` never waits for the environment,
+  and `cross_validate`, `cross_val_score`, `cross_val_predict`, `learning_curve`, `validation_curve` and
+  `permutation_test_score` are one run each (a fit went from 188 to about 6 ms).
+- `kaimei import mlflow` read only inside the folder: an `artifact_uri` elsewhere, on another host or a UNC path,
+  and links out of the folder, are never looked at (a shared folder could have your own files uploaded, and on
+  Windows looking at `\\host\share` sends your credentials). The Neptune, CSV/JSON Lines and TensorBoard
+  importers and `kaimei sync` (file records, checkpoint structures) read only inside their folder too.
+- `kaimei sync` sends a crash as a request instead of a journal record, and judges a writer by its process on this
+  machine, not only by its lock's age: a live run whose lock looked old was marked crashed and lost its later
+  points.
+- Plain `torchrun` (no `--rdzv-id`) made a run per rank; the ranks now share rank 0's run through torchrun's store
+  (or the process group's). A rank with nothing to share an id by keeps its journal local and says to pass `id=`.
+- `kaimei.compat.wandb.install()` no longer serves stubs to the real wandb's own imports (its `init` imports
+  `wandb.sdk.lib.service_connection` on first use).
+- The PyTorch adapter keeps at most 1,024 losses between optimizer steps, and the optimizer drives the run's step
+  from its first step: a loop that updates its weights by hand kept every loss tensor and logged at step 0.
+- Bodies are gzipped only on the routes Kaimei reads gzip on (records, landscapes, checkpoints, probe results,
+  probe sets); a 415 elsewhere no longer turns gzip off for every later batch.
+- A run on a local or self-hosted API no longer prints a link to Kaimei's dashboard: the link comes from the API's
+  host (`KAIMEI_DASHBOARD_URL` names one for any other), and `run.url` is None when it isn't known.
+- `run.watch(..., detail=)` at a more detailed level than the run's sends the level to Kaimei.
+- Health: the API's detectors module, copied byte for byte (no `exploding_gradients` from tiny norms, no
+  `non_finite` for steps a GradScaler skipped, prediction collapse and overconfidence from probe evaluations).
 
 ## 0.21.0 — 2026-12-06
 
