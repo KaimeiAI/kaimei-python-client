@@ -721,3 +721,48 @@ def test_runs_per_fit_read_git_once_and_never_wait_for_it(tmp_path: Path, monkey
     LinearRegression().fit(X, y)  # warm: read on the training thread at once, no thread at all
     assert time.perf_counter() - began < 0.5
     assert read_journals(find_journals(tmp_path)[-1:])["run"]["environment"]["git"]["commit"] in ("abc123",)
+
+
+# --- gzip only where Kaimei reads it ------------------------------------------------------------------------------
+
+
+class GzipFake(FakeKaimei):
+    """Kaimei answers 415 unsupported_encoding (no param) to a gzip body anywhere but its five gzip routes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.encodings: list = []
+
+    def respond(self, method: str, path: str, query: str, headers: Dict[str, str], content: bytes) -> Tuple[int, Dict[str, str], Any]:
+        gzipped = headers.get("content-encoding") == "gzip"
+        self.encodings.append((method, path, gzipped, len(content)))
+        if gzipped and U.gzip_route(method, path) is None:
+            return _error(415, "unsupported_encoding", "This route reads plain JSON.")
+        return super().respond(method, path, query, headers, content)
+
+
+def test_large_bodies_are_gzipped_only_on_the_routes_kaimei_reads_gzip_on(tmp_path: Path) -> None:
+    """A large run create or PATCH was gzipped, refused (415), and the 415 turned gzip off for every later batch."""
+    fake = GzipFake()
+    big = {"notes_" + str(i): "x" * 200 for i in range(120)}  # a config of about 26 KB
+    run = kaimei.init(project="p", client=fake.client(), dir=tmp_path, config=big, sync="after", **OPTIONS)
+    run.config.update({"more": "y" * 40_000})
+    for i in range(3000):
+        run.log({"train/loss": 1.0 / (i + 1), "train/acc": i / 3000})
+    run.finish()
+    assert fake.steps(run.id, "train/loss") == list(range(3000))
+    sizes = {(method, path): size for method, path, _gz, size in fake.encodings}
+    assert sizes[("POST", "/v1/runs")] > 16 * 1024 and sizes[("PATCH", f"/v1/runs/{run.id}")] > 16 * 1024
+    assert not [e for e in fake.encodings if e[2] and U.gzip_route(e[0], e[1]) is None]  # never a 415
+    records = [gz for method, path, gz, _size in fake.encodings if path.endswith("/records")]
+    assert records and all(records)  # still gzipped after the large create and PATCH
+
+
+def test_gzip_routes() -> None:
+    assert [U.gzip_route("POST", f"/v1/runs/run_abc/{tail}") for tail in ("records", "landscapes", "checkpoints", "probe-results")] == [
+        "records", "landscapes", "checkpoints", "probe-results",
+    ]
+    assert U.gzip_route("POST", "/v1/probe-sets") == "probe-sets"
+    for method, path in (("POST", "/v1/runs"), ("PATCH", "/v1/runs/run_abc"), ("POST", "/v1/runs/run_abc/finish"),
+                         ("POST", "/v1/runs/run_abc/heartbeat"), ("POST", "/v1/runs/run_abc/files"), ("GET", "/v1/runs/run_abc/records")):
+        assert U.gzip_route(method, path) is None, path

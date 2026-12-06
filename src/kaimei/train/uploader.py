@@ -59,6 +59,16 @@ HEARTBEAT_SECONDS = 30.0
 #: Events, console lines, findings and definitions in one batch.
 MAX_ITEMS = 2000
 GZIP_ABOVE = 16 * 1024
+#: The routes Kaimei reads a gzip body on (any other answers 415 unsupported_encoding): a batch's records, a
+#: landscape, a checkpoint, probe results and a probe set. Bodies over GZIP_ABOVE go there compressed.
+_GZIP_ROUTES = re.compile(r"^/v1/(?:runs/[^/]+/(records|landscapes|checkpoints|probe-results)|(probe-sets))$")
+
+
+def gzip_route(method: str, path: str) -> Optional[str]:
+    """The name of the route when Kaimei reads a gzip body there (``records``, ``landscapes``, ``checkpoints``,
+    ``probe-results``, ``probe-sets``), else None."""
+    match = _GZIP_ROUTES.match(path) if method == "POST" else None
+    return (match.group(1) or match.group(2)) if match else None
 REQUEST_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 #: Waits after a quota refusal: 5 minutes, doubling to 30.
 QUOTA_WAIT = 300.0
@@ -305,7 +315,8 @@ class Uploader:
         self.finishing = False
         self.sent_points = 0
         self._mutex = threading.RLock()
-        self._gzip = True
+        #: Routes whose gzip bodies Kaimei refused (an older API): sent plainly from then on, those routes only.
+        self._plain: set = set()
         self._said = Once()
         self._unreachable = False
         self._quota_wait = QUOTA_WAIT
@@ -541,13 +552,14 @@ class Uploader:
         except (ValueError, TypeError):
             raw = json.dumps(json_safe(body), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json", **dict(extra or {})}
-        if self._gzip and len(raw) > GZIP_ABOVE:
+        route = gzip_route(method, path)
+        if route is not None and route not in self._plain and len(raw) > GZIP_ABOVE:
             raw = gzip.compress(raw, 6)
             headers["Content-Encoding"] = "gzip"
         status, data, answer = self._request(method, path, content=raw, headers=headers)
-        if status in (400, 415) and "Content-Encoding" in headers and not _error(data).get("param"):
-            # A server that can't read gzip: say it plainly from now on.
-            self._gzip = False
+        if status in (400, 415) and route is not None and "Content-Encoding" in headers and not _error(data).get("param"):
+            # This route of this server can't read gzip: say it plainly there from now on (the others keep gzip).
+            self._plain.add(route)
             return self._send_json(method, path, body, extra)
         return status, data, answer
 
