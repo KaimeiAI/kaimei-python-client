@@ -655,8 +655,13 @@ def test_scipy_callback_logs_iterations_and_stops(tmp_path: Path) -> None:
     run._stop_requested = True
     stopped = optimize.minimize(rosen, np.zeros(3), method="BFGS", callback=run.scipy_callback())
     assert stopped.nit == 1
-    old_style = optimize.minimize(rosen, np.zeros(3), method="SLSQP", callback=run.scipy_callback(fun=rosen))
-    assert old_style.success
+    # A method that hands the callback only the point (TNC, COBYLA, and SLSQP in older SciPy) gets the objective from
+    # fun=, and isn't stopped: only a method that takes StopIteration is. SciPy's rewritten SLSQP now takes it, so
+    # the point-only call is made here directly rather than through a method.
+    old_style = run.scipy_callback(fun=rosen)
+    old_style(np.zeros(3))
+    run._flush()
+    assert _scalars(run)["train/loss"][-1][1] == pytest.approx(rosen(np.zeros(3)))
     run.finish()
 
 

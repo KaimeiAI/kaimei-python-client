@@ -325,10 +325,10 @@ def test_an_mlflow_server_through_its_rest_api(tmp_path: Path) -> None:
 
 def test_pace_keeps_to_its_rate() -> None:
     pace = Pace(rate=20)
-    began = time.monotonic()
+    began = time.perf_counter()
     for _ in range(5):
         pace.wait()
-    assert time.monotonic() - began >= 0.19  # four gaps of 0.05 s
+    assert time.perf_counter() - began >= 0.19  # four gaps of 0.05 s
 
 
 def test_a_source_rate_limit_is_waited_out_then_the_call_goes_through() -> None:

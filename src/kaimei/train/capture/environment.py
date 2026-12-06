@@ -205,7 +205,7 @@ def cpu_model() -> Optional[str]:
                 for line in handle:
                     if line.lower().startswith("model name"):
                         return line.split(":", 1)[1].strip()
-        elif system == "Windows":
+        elif sys.platform == "win32":  # what mypy reads as Windows-only, so a check on Linux leaves winreg alone
             import winreg
 
             key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")

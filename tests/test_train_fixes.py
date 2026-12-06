@@ -1016,7 +1016,9 @@ def test_rank_0_watching_alone_never_waits_in_a_collective(tmp_path: Path, ranks
         if rank == 0:
             run = kaimei.init(project="p", dir=tmp_path / f"rank{rank}", sync="offline", rank=0, world_size=2, make_current=False, **OPTIONS)
             engine = run.watch(model, optimizer)
-        _train_ranked(torch, dist, model, optimizer, 30)
+        # 25 updates: captures at 1, 10 and 20 whether or not the governor slows capture down after update 10, which
+        # depends on timing (at 30, a busy machine captured at update 30 as well).
+        _train_ranked(torch, dist, model, optimizer, 25)
         if engine is not None:
             engine.run.finish()
             return engine._collective, engine.governor.captures

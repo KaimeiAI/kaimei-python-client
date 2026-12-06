@@ -218,7 +218,7 @@ def distribution(value: Any, hist: bool = True) -> Tuple[List[float], Optional[H
     finite = arr[np.isfinite(arr)]
     if finite.size == 0:
         return [math.nan] * len(QUANTILES), None
-    lo, hi = float(finite.min()), float(finite.max())
+    lo, hi = float(np.min(finite)), float(np.max(finite))  # NumPy 2.5's stubs match no overload of finite.min()
     sample = finite
     if finite.size > SAMPLE:
         sample = np.random.default_rng(0).choice(finite, SAMPLE, replace=False)

@@ -83,14 +83,16 @@ def _artifact_dir(meta: Dict[str, Any], run_dir: Path, root: Path) -> Optional[P
     """The run's artifacts: where its ``artifact_uri`` says when that is inside the mlruns folder ``root``, else its
     own ``artifacts`` folder. A URI elsewhere (``file:///home/you``, ``file://host/share``, a UNC path) is never
     looked at: a shared folder could otherwise have your own files read and uploaded, and on Windows looking at
-    ``\\\\host\\share`` sends your credentials to that host."""
+    ``\\\\host\\share`` sends your credentials to that host. Nor is one with a backslash, on any system: MLflow writes
+    ``file:`` URIs with ``/``, and on Linux ``\\\\host\\share`` would be read as a file name in the folder."""
     uri = str(meta.get("artifact_uri") or "")
     if uri.startswith("file:"):
         parsed = urlparse(uri)
         path = unquote(parsed.path)
         if os.name == "nt" and path[:1] == "/" and path[2:3] == ":":
             path = path[1:]
-        candidate = inside(root, path) if parsed.netloc in ("", "localhost") and path else None
+        on_this_machine = parsed.netloc in ("", "localhost") and bool(path) and "\\" not in path
+        candidate = inside(root, path) if on_this_machine else None
         if candidate is not None and candidate.is_dir():
             return candidate
     local = inside(root, run_dir / "artifacts")

@@ -180,7 +180,7 @@ class Pace:
 
     def wait(self) -> None:
         with self._lock:
-            now = time.monotonic()
+            now = time.perf_counter()  # monotonic too, and fine-grained: before 3.13, Windows' monotonic moves in 15.6 ms ticks
             due = self._last + self.interval
             if due > now:
                 self.sleep(due - now)

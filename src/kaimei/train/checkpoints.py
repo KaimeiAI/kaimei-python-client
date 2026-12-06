@@ -64,7 +64,7 @@ def _structure_files(run: "Run", ref: str, extraction: Any) -> Dict[str, Optiona
         import numpy as np
 
         tensors_name = f"{ref}.tensors.npz"
-        arrays = {}
+        arrays: Dict[str, Any] = {}  # NumPy 2.5's stubs read savez's **kwargs as its bool options
         for index, (key, array) in enumerate(extraction.tensors.items()):
             names[f"t{index}"] = key
             arrays[f"t{index}"] = np.asarray(array)
