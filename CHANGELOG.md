@@ -14,9 +14,8 @@ training routes (`/v1/runs`); against an older one a run says so once and keeps 
   PyTorch, JAX and TensorFlow tensors (kept as references and read on a background thread, never with `.item()` on
   the training thread), arrays (9 quantiles and a 64-bin histogram), and `kaimei.Image`, `Text` and `Table` (run
   files). Also `define`, `event`, `note`, `alert`, `config` (secret-looking keys masked; changes sent as updates),
-  `summary`, `tags`, `notes`, `dataset(name, fingerprint)`, `watch(model)` (module tree), `checkpoint` (the
-  timeline event; uploads come later), `stop_requested`, `on_finding(callback)`, `policy(stop_on=[...])` and
-  `finish(status=, model=)`.
+  `summary`, `tags`, `notes`, `dataset(name, fingerprint)`, `watch(model)` (module tree), `checkpoint`,
+  `probe`, `stop_requested`, `on_finding(callback)`, `policy(stop_on=[...])` and `finish(status=, model=)`.
 - **A local journal** under `./kaimei-runs/<run id>/` (`dir=`, `KAIMEI_DIR`): append-only, length-prefixed,
   checksummed records with columns packed by the standard library, flushed every second. A torn or corrupt record is
   skipped on reading, so a journal survives `kill -9`.
@@ -33,10 +32,32 @@ training routes (`/v1/runs`); against an older one a run says so once and keeps 
 - **Adapters** for PyTorch loops, Lightning, Hugging Face Transformers, Accelerate, Keras, XGBoost, LightGBM,
   CatBoost, scikit-learn (one run per `*SearchCV` candidate), scipy.optimize (`run.scipy_callback()`), Optuna (one
   run per trial), Stable-Baselines3 and TensorBoard writers; each stops its loop when the run is asked to stop.
-- **Client-side health check** `non_finite` (NaN or infinity in a loss or the gradient norm), the hook for the
-  mirrored detectors to come (`kaimei.train.health`).
-- **The `kaimei` command**: `login`, `sync`, `runs ls [--local]`, `export --format jsonl|csv|parquet`, `gc` and
-  `tensorboard [--follow]`.
+- **Client-side health checks** `non_finite`, `divergence`, `loss_spike`, `exploding_gradients` and
+  `loss_scale_collapse` on the journal thread (a non-finite value within milliseconds), behind the interface of the
+  API's detectors module (`RunData`, `Series`, `evaluate`) so its byte-for-byte copy replaces the client's own;
+  no check but `non_finite` fires in a run's first 200 steps. `run.policy(stop_on=[...], checkpoint_on_stop=)` stops
+  the run offline (unknown detector names warn); `run.on_finding` hears the client's findings and Kaimei's; every
+  adapter stops its loop on such a stop.
+- **Checkpoints**: `run.checkpoint(model, label=None, upload="auto", step=None)` records the step's metrics and a
+  `checkpoint` event; `"auto"` sends the structure with weights summarised as shapes and statistics,
+  `"structure"` with every weight (both to a hidden checkpoint model, through `client.models.upload_structure`),
+  `"results"` only probe predictions, `"none"` the metrics and `path=`. Quota refusals and unreadable models are
+  said once and never reach training.
+- **Probe sets**: `run.probe(examples, labels=None, ids=None, every="epoch", send_inputs=False)` registers ids,
+  labels and an inputs fingerprint (inputs stay local unless `send_inputs=True`), and posts predictions computed
+  here for PyTorch, Keras, scikit-learn, XGBoost and LightGBM at each epoch, evaluation, checkpoint or `N` steps;
+  `run.evaluate_probes(model)` for custom loops. Checkpoints and probes are journal records: resumable, sent once
+  (`Idempotency-Key`), and sent by `kaimei sync` for offline runs.
+- **`kaimei.compat.wandb`**: `import kaimei.compat.wandb as wandb` maps `init`, `log`, `config`, `summary`,
+  `define_metric`, `watch`, `alert`, `Image`, `Histogram`, `Table`, `finish` and `wandb.run` onto Kaimei;
+  `install()` makes `import wandb` resolve to it (the Hugging Face trainer's `report_to="wandb"` feeds Kaimei);
+  `tee=True` also writes to W&B. Unsupported calls warn once and do nothing.
+- **`kaimei import`** from W&B (`wandb.Api`, full history), MLflow (a tracking server's REST API or a local
+  `mlruns` folder), TensorBoard, Neptune exports, Comet, ClearML, Aim, and CSV or JSON Lines in a documented layout:
+  original timestamps, `source: "import"` with `imported_from`, resumable with a local state file, skips runs
+  already copied, paced to the source's rate limits.
+- **The `kaimei` command**: `login`, `sync`, `runs ls [--local]`, `export --format jsonl|csv|parquet`, `gc`,
+  `tensorboard [--follow]` and `import <source> <target>`.
 - `client.runs`: `list`, `iterate`, `get`, `update`, `stop`, `delete`, `export`, `series`, `points`, `events`,
   `logs`, `findings`, `compare`.
 
