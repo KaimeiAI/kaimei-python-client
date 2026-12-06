@@ -15,6 +15,7 @@ the average ``train_loss``) go to the summary. The training arguments and model 
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, Optional
 
 from .._util import json_safe
@@ -100,6 +101,12 @@ def callback_class() -> Any:
             if run is None or not logs:
                 return control
             mapped = map_logs(dict(logs))
+            norm = mapped["series"].get("opt/grad_norm")
+            if getattr(args, "fp16", False) and isinstance(norm, float) and not math.isfinite(norm):
+                # fp16 trains through a GradScaler: an infinite or NaN norm is its overflow (the step is skipped and
+                # the scale lowered), healthy mixed precision, not a non-finite gradient to report. As the PyTorch
+                # adapter does for a plain loop (found end to end).
+                del mapped["series"]["opt/grad_norm"]
             if mapped["series"]:
                 run._log_internal(mapped["series"], step=int(state.global_step))
             if mapped["summary"]:

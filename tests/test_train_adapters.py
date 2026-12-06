@@ -311,6 +311,29 @@ def test_transformers_trainer(tmp_path: Path) -> None:
     assert run["run"]["framework"] == "transformers" and run["run"]["status"] == "finished"
 
 
+def test_transformers_fp16_overflow_is_no_nonfinite_gradient(tmp_path: Path) -> None:
+    """With fp16 the trainer's GradScaler overflows by design (it skips that step): the infinite grad_norm the trainer
+    logs then is no point of opt/grad_norm. Without fp16 a non-finite norm is a real one and is kept."""
+    pytest.importorskip("transformers")
+    from types import SimpleNamespace
+
+    from kaimei.train.adapters.transformers import callback_class
+
+    for fp16 in (True, False):
+        folder = tmp_path / ("fp16" if fp16 else "fp32")
+        run = kaimei.init(dir=folder, sync="offline", **QUIET)
+        callback = callback_class()(run=run)
+        state = SimpleNamespace(global_step=8, is_world_process_zero=True)
+        callback.on_log(SimpleNamespace(fp16=fp16), state, SimpleNamespace(), logs={"loss": 0.7, "grad_norm": float("inf")})
+        state.global_step = 16
+        callback.on_log(SimpleNamespace(fp16=fp16), state, SimpleNamespace(), logs={"loss": 0.6, "grad_norm": 1.5})
+        run.finish()
+        series = _one(folder)["by_key"]
+        assert [v for _s, v in series["train/loss"]] == pytest.approx([0.7, 0.6])
+        norms = [v for _s, v in series["opt/grad_norm"]]
+        assert norms == ([1.5] if fp16 else [float("inf"), 1.5])
+
+
 def test_transformers_stops_when_asked(tmp_path: Path) -> None:
     transformers, model, arguments, data = _hf_parts(tmp_path, num_train_epochs=5)
     from kaimei.train.adapters.transformers import callback_class
