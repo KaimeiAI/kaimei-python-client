@@ -1028,7 +1028,8 @@ Statistics are computed on the device in a few fused operations (`torch._foreach
 launch) and copied off asynchronously; a background thread turns them into numbers, so the training thread never
 waits. The update ratio keeps a copy of the weights on capture steps; `update="estimate"` reads it from SGD, Adam or
 AdamW state instead. An overhead governor compares each capture's cost with the step time, and past the budget
-(`overhead=0.03`) doubles the intervals and records a `governor` event; the run's summary says what capture cost.
+(`overhead=0.03`) doubles the intervals (under a quarter of it, halves them again) and records a `governor` event;
+the first capture, which loads what later ones reuse, is left out. The run's summary says what capture cost.
 With data parallelism only rank 0 captures; with FSDP, FSDP2, tensor parallelism or ZeRO-3 each rank sums its shards
 and one all-reduce makes whole-tensor numbers. Keras models get the same with `kaimei.keras.instrument(model)` (by
 itself under autolog), and JAX with an Optax transformation that measures inside `jit`:

@@ -115,11 +115,15 @@ class Schedule:
     def slow_down(self) -> None:
         self.factor *= 2
 
+    def speed_up(self) -> None:
+        self.factor = max(1, self.factor // 2)
+
 
 class Governor:
     """Keeps captures under ``budget`` of step time. It learns the step time from steps that captured nothing, and
     after each capture compares that capture's cost, spread over the steps until the next one, with it. Past the
-    budget it doubles the schedule's intervals and says so (a ``governor`` event). Off at ``detail="max"``."""
+    budget it doubles the schedule's intervals, and under a quarter of it halves them again (down to the schedule's
+    own), saying so each time (a ``governor`` event). Off at ``detail="max"``."""
 
     def __init__(self, schedule: Schedule, budget: float = OVERHEAD, enabled: bool = True) -> None:
         self.schedule = schedule
@@ -140,7 +144,8 @@ class Governor:
         self.step_time = seconds if self.step_time is None else 0.8 * self.step_time + 0.2 * seconds
 
     def captured(self, seconds: float, n: int) -> Optional[Dict[str, Any]]:
-        """A capture at step ``n`` cost ``seconds``. Returns the governor event's payload when it slowed down."""
+        """A capture at step ``n`` cost ``seconds``. Returns the governor event's payload when it changed the
+        schedule's pace."""
         self.captures += 1
         self.total_capture += seconds
         if self.captures == 1:
@@ -154,10 +159,18 @@ class Governor:
         interval = self.schedule.interval(n)
         share = self.capture_time / (interval * self.step_time)
         self.last_share = share
-        if not self.enabled or share <= self.budget:
+        if not self.enabled:
             return None
         before = self.schedule.interval(n)
-        self.schedule.slow_down()
+        if share > self.budget:
+            self.schedule.slow_down()
+        elif share < self.budget / 4 and self.schedule.factor > 1:
+            # Far under the budget: the steps got slower, or the schedule's own interval grew (every 10 steps up to
+            # step 500, every 50 after, so a factor set early leaves captures 5 times sparser than the budget
+            # allows). Halving keeps the share under half the budget, so it never swings back.
+            self.schedule.speed_up()
+        else:
+            return None
         return {
             "overhead": round(share, 5),
             "budget": self.budget,

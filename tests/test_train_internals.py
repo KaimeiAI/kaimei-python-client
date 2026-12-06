@@ -98,6 +98,28 @@ def test_the_first_capture_is_a_warm_up_the_governor_ignores() -> None:
     assert governor.total_capture == pytest.approx(6.5 + 19 * 0.001)
 
 
+def test_the_governor_speeds_captures_back_up_far_under_the_budget() -> None:
+    """Captures of 55 ms on 5 ms steps: the governor slows them to fit 3 % while the schedule says every 10 steps.
+    After step 500 the schedule's own interval is 5 times longer, and the factor set early left captures every 3,200
+    steps, at 0.3 % (found end to end). Far under the budget, it halves the factor again, and settles."""
+    schedule = I.Schedule()
+    governor = I.Governor(schedule, budget=0.03)
+    for _ in range(10):
+        governor.step(0.005)
+    events, factors = [], {}
+    for n in range(1, 20_001):
+        if schedule.due(n):
+            event = governor.captured(0.055, n)
+            if event:
+                events.append(event)
+        factors[n] = schedule.factor
+    assert factors[500] >= 32  # early: every 10 steps, slowed to fit
+    assert any(e["interval"] < e["interval_before"] for e in events)  # sped back up after step 500
+    share = 0.055 / (schedule.interval(20_000) * 0.005)
+    assert 0.03 / 4 <= share <= 0.03 and schedule.interval(20_000) < 3_200
+    assert factors[20_000] == factors[15_000]  # settled
+
+
 def test_layers_globs_and_the_tensor_limit(caplog) -> None:
     names = [f"encoder.{i}.weight" for i in range(10)] + ["head.weight", "head.bias"]
     assert I.select(names, "head.*") == [10, 11]
