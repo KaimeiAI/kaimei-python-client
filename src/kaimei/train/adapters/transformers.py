@@ -19,7 +19,7 @@ import math
 from typing import Any, Dict, Optional
 
 from .._util import json_safe
-from . import Patches, end_run, ensure_run, numeric
+from . import Patches, end_run, ensure_run, numeric, participate
 
 _patches = Patches()
 _built: Dict[str, Any] = {}
@@ -68,6 +68,8 @@ def callback_class() -> Any:
             self._run = run
             self._owned = False
             self._options = run_options
+            #: On the other ranks: an engine taking part in a sharded model's captures (see adapters.participate).
+            self._participant: Any = None
 
         def _ready(self, state: Any) -> Any:
             if not getattr(state, "is_world_process_zero", True):
@@ -79,6 +81,9 @@ def callback_class() -> Any:
         def on_train_begin(self, args: Any, state: Any, control: Any, model: Any = None, **kwargs: Any) -> Any:
             run = self._ready(state)
             if run is None:
+                if model is not None and self._participant is None and not getattr(state, "is_world_process_zero", True):
+                    # Rank 0 records, and a sharded model's captures all-reduce over every rank: this one takes part.
+                    self._participant = participate(model, self._options)
                 return control
             run._advance_step(int(state.global_step), driver=DRIVER)
             run._patch({"environment": {"framework": "transformers"}})
@@ -154,6 +159,9 @@ def callback_class() -> Any:
             return control
 
         def on_train_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+            if self._participant is not None:
+                self._participant.close()
+                self._participant = None
             run = self._run
             if run is not None:
                 run._release_driver(DRIVER)

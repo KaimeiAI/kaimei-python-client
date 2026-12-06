@@ -18,15 +18,26 @@ on CUDA); the run's journal thread reads the numbers, so the training thread nev
 
 Distributed training: with plain data parallelism the gradients are the same on every rank, so rank 0 alone
 captures. With sharded parameters (FSDP, FSDP2 or tensor-parallel DTensors, DeepSpeed ZeRO-3) every rank sums its
-shards and one ``all_reduce`` per capture (two at ``full``: extremes, then histogram counts and sums) makes
-whole-tensor numbers; rank 0 records them.
+shards and one ``all_reduce`` per capture (two more at ``full``: extremes, then histogram counts) makes whole-tensor
+numbers; rank 0 records them. A collective is only ever issued when every rank issues it:
+
+- at the first capture the ranks agree, through the job's store, whether every rank watches the model (each says
+  so, rank 0 waits up to ``JOIN_WAIT`` seconds for them and decides). If one doesn't (a script that watches on rank 0
+  only), no rank issues a collective: rank 0 records its own shards' numbers and says so once;
+- captures are decided by the step alone, on every rank alike;
+- each capture's all-reduce also carries each rank's word: that its capture went well (an error, or a run that
+  finished, says otherwise, and sends zeros of the same size), and its governor's vote. Every rank reads the same
+  sums at its next capture, so all of them stop together, and slow down or speed up together;
+- a rank whose run finishes keeps taking part until that next capture.
 """
 
 from __future__ import annotations
 
 import gc
+import hashlib
 import inspect
 import math
+import os
 import threading
 import time
 import weakref
@@ -74,6 +85,10 @@ ATTENTION_SEQUENCES = 8
 FULL_SAMPLE = 16_384
 #: Activations up to this size get exact means, spreads and shares; larger ones take them from their sample.
 ACT_EXACT = 1 << 18
+#: Sharded parameters: how long rank 0 waits at the first capture for every rank to say it watches the model (the
+#: ranks are in step, so this is a moment unless one doesn't), and how much longer the others wait for its answer.
+JOIN_WAIT = 10.0
+ANSWER_WAIT = 30.0
 
 
 def _torch() -> Any:
@@ -222,6 +237,13 @@ class TorchEngine:
         self._all_ids = {id(p) for _n, p in pairs}
         self.mode = _distributed_mode(model, self.params)
         self.emits = self.mode in ("local", "rank0") or (self.mode == "sharded" and _rank() == 0)
+        # Sharded parameters: True once every rank agreed to all-reduce each capture, False for shard-local numbers
+        # (no collective), None until the first capture asks (see _agree).
+        self._collective: Optional[bool] = None if self.mode == "sharded" else False
+        self._fault: Optional[BaseException] = None
+        self._closing = False
+        self._verdict: Optional[Tuple[Any, Any]] = None
+        self._slot, self._signature = _slot(self.names, self.level) if self.mode == "sharded" else ("", "")
         self._states: "weakref.WeakKeyDictionary[Any, _OptState]" = weakref.WeakKeyDictionary()
         self._owned: "weakref.WeakKeyDictionary[Any, set]" = weakref.WeakKeyDictionary()
         self._mine: "weakref.WeakKeyDictionary[Any, bool]" = weakref.WeakKeyDictionary()
@@ -336,9 +358,14 @@ class TorchEngine:
         try:
             state = self._state(optimizer)
             n = state.count + 1
-            state.capturing = self.schedule.due(n) and not getattr(self.run, "finished", False)
+            # With sharded parameters every rank captures at the same steps, decided by the step alone: a rank whose
+            # run finished says so in the capture's all-reduce instead of leaving the others waiting in it.
+            lockstep = self.mode == "sharded" and self._collective is not False
+            state.capturing = self.schedule.due(n) and (lockstep or not getattr(self.run, "finished", False))
             if not state.capturing:
                 return
+            state.w_sums = None
+            state.before = None
             began = time.perf_counter()
             torch = _torch()
             with torch.no_grad():
@@ -368,18 +395,24 @@ class TorchEngine:
             if state.noise_prev is not None and state.primary and not state.capturing:
                 self._noise_second_step(optimizer, state)
             if state.capturing:
+                if self._collective is None:
+                    self._agree()
                 if state.primary:
                     self._disarm()
                 began = time.perf_counter()
                 try:
-                    self._capture(optimizer, state, n)
+                    if self._collective:
+                        self._capture_together(optimizer, state, n)
+                    else:
+                        self._capture(optimizer, state, n)
                 finally:
                     state.before = None
                     state.capturing = False
                 spent = state.pre_seconds + (time.perf_counter() - began) + (self._hook_seconds if state.primary else 0.0)
                 self._hook_seconds = 0.0
-                if state.primary:
-                    slowed = self.governor.captured(spent, n)
+                if state.primary and not self._failed:
+                    # Together, a capture's cost is a vote, sent with the next capture's all-reduce.
+                    slowed = self.governor.captured(spent, n, act=not self._collective)
                     if slowed is not None and self.emits:
                         self.run.event("governor", step=state.step, **slowed)
                 state.last = time.perf_counter()
@@ -387,16 +420,103 @@ class TorchEngine:
                 if state.last is not None and state.primary:
                     self.governor.step(now - state.last)
                 state.last = now
-            if state.primary and self.schedule.due(n + 1):
+            if state.primary and self.schedule.due(n + 1) and not self._closing:
                 self._arm()
         except Exception as exc:  # noqa: BLE001
             self._fail(exc)
 
     def _fail(self, exc: BaseException) -> None:
+        if self._collective and not self._failed:
+            # The other ranks all-reduce with this one at its next capture: it stays to send zeros and say it can't,
+            # and every rank stops there.
+            if self._fault is None:
+                self._fault = exc
+                warn_once(f"torch-capture:{id(self)}", "Kaimei: per-layer capture stops on every rank after an error: %s", exc)
+                log.debug("Kaimei: capture failed", exc_info=True)
+            return
         self._failed = True
         self._disarm()
         warn_once(f"torch-capture:{id(self)}", "Kaimei: per-layer capture stopped after an error: %s", exc)
         log.debug("Kaimei: capture failed", exc_info=True)
+
+    # --- sharded parameters: every rank, or none --------------------------------------------------------------------
+
+    def _agree(self) -> None:
+        """At the first capture of sharded parameters: does every rank watch this model? Each rank says so in the
+        job's store, rank 0 waits for all of them (``JOIN_WAIT``) and decides with a compare-and-set, and a rank
+        that hears nothing in time sets the answer to no, the same way, so every rank ends with one answer. No:
+        captures stay on this rank's shards, with no collective."""
+        self._collective = False
+        rank = _rank()
+        try:
+            import datetime
+
+            import torch.distributed as dist
+
+            world = dist.get_world_size()
+            attempt = os.environ.get("TORCHELASTIC_RESTART_COUNT", "0")
+            store = dist.PrefixStore(f"kaimei/engine/{attempt}/{self._slot}/", dist.distributed_c10d._get_default_store())
+            store.set(f"here/{rank}", self._signature)
+            if rank == 0:
+                everyone = [f"here/{r}" for r in range(world)]
+                try:
+                    store.wait(everyone, datetime.timedelta(seconds=JOIN_WAIT))
+                    alike = all(store.get(key).decode("utf-8") == self._signature for key in everyone)
+                except Exception:  # noqa: BLE001 - a rank that doesn't watch never says so
+                    alike = False
+                answer = store.compare_set("decision", "", "1" if alike else "0")
+                store.set("decided", "1")  # what the others wait on: a compare-and-set wakes no waiting rank
+            else:
+                try:
+                    store.wait(["decided"], datetime.timedelta(seconds=JOIN_WAIT + ANSWER_WAIT))
+                    answer = store.get("decision")
+                except Exception:  # noqa: BLE001 - rank 0 doesn't watch: the answer is no, for rank 0 too
+                    answer = store.compare_set("decision", "", "0")
+            self._collective = bytes(answer).decode("utf-8") == "1"
+        except Exception:  # noqa: BLE001
+            log.debug("Kaimei: the ranks couldn't agree on capturing together.", exc_info=True)
+            self._collective = False
+        if not self._collective:
+            warn_once(
+                f"shard-local:{self._slot}",
+                "Kaimei: not every rank watches this sharded model (or they watch it differently), so rank %d's "
+                "per-layer capture covers its own shards only, with no all-reduce. Call run.watch on every rank "
+                "(the Hugging Face and Lightning adapters do) for whole-tensor numbers.",
+                rank,
+            )
+
+    def _settle(self) -> bool:
+        """The last capture's verdict, read now (its values crossed to the host while training went on): every
+        rank reads the same sums, so every rank stops, slows down or speeds up here alike. False when capture
+        stops."""
+        verdict, self._verdict = self._verdict, None
+        if verdict is None:
+            return True
+        host, event = verdict
+        if event is not None:
+            event.synchronize()
+        ok, slow, fast, faults, world = host.tolist()
+        if ok < world or faults > 0:
+            self._stop_together(int(world - ok))
+            return False
+        if self.governor.enabled:
+            changed = self.governor.decide("slow" if slow > 0 else "fast" if fast >= world else None)
+            if changed is not None and self.emits:
+                self.run.event("governor", step=self._run_step(), **changed)
+        return True
+
+    def _stop_together(self, ranks: int) -> None:
+        if self._fault is None and not self._closing:
+            warn_once(
+                f"torch-capture-stop:{id(self)}",
+                "Kaimei: per-layer capture stopped on every rank: %d rank(s) couldn't go on (an error, or a finished "
+                "run).",
+                ranks,
+            )
+        self._failed = True
+        self._disarm()
+        if self._closing:
+            self._close_now()
 
     # --- one capture ------------------------------------------------------------------------------------------------
 
@@ -411,6 +531,8 @@ class TorchEngine:
         return gen
 
     def _capture(self, optimizer: Any, state: _OptState, n: int) -> None:
+        """A capture of this rank's own tensors, with no collective (collectives happen only in
+        :meth:`_capture_together`, which every rank runs alike)."""
         torch = _torch()
         plist = state.plist
         if not plist:
@@ -418,7 +540,6 @@ class TorchEngine:
         names = [self.names[i] for i in plist]
         hist = self._captures % self.histogram_every == 0
         self._captures += 1
-        sharded = self.mode == "sharded"
         pieces = _Pieces()
         with torch.no_grad():
             params = [self.params[i] for i in plist]
@@ -433,9 +554,6 @@ class TorchEngine:
             if self.level >= 2:
                 extra_sums = self._optimizer_state(optimizer, plist)
             totals = [g_sums, u_sums, w_sums] + [values for _k, _n, values in extra_sums]
-            if sharded:
-                totals = _all_reduce_sum(totals)
-            g_sums, u_sums, w_sums = totals[0], totals[1], totals[2]
             g_norm, g_zero, g_bad = S.finish(g_sums)
             u_norm, _u_zero, _u_bad = S.finish(u_sums)
             w_norm, _w_zero, w_bad = S.finish(w_sums)
@@ -454,7 +572,7 @@ class TorchEngine:
                     pieces.matrix(key, columns, torch.sqrt(total[:, 0]))
             dists = S.Distributions(self.sample_size, self._generator)
             if self.level >= 2:
-                self._distributions(pieces, dists, names, weights, grads, deltas, hist, sharded)
+                self._distributions(dists, names, weights, grads, deltas, hist)
                 if self.scaler is not None and getattr(self.scaler, "_scale", None) is not None:
                     pieces.scalar("opt/loss_scale", self.scaler._scale.reshape(()).to(torch.float64))
             if state.primary and self.level >= 2:
@@ -466,6 +584,250 @@ class TorchEngine:
                 pieces.dist(key, values, with_hist)
         if self.emits:
             self._send(pieces, state.step, state.when)
+
+    def _capture_together(self, optimizer: Any, state: _OptState, n: int) -> None:
+        """A capture of sharded parameters on every rank alike. One sum-reduction holds every rank's shard sums
+        (gradients, updates, weights, optimizer state and, at ``max``, micro-batch gradients) and its word on the
+        capture: that it went well, and its governor's vote. At ``full`` a max-reduction (extremes) and a
+        sum-reduction (histogram counts) follow, each with a fault flag. Each is issued whatever happened on this
+        rank (a failure sends zeros of the same size and says so), and what the flags say is acted on at the next
+        capture, when their values are on the host: the training thread never waits for a transfer."""
+        if not self._settle() or not state.plist:
+            return  # (the same on every rank: the verdict is the same, and so are the tensors)
+        torch = _torch()
+        plist = state.plist
+        count = len(plist)
+        names = [self.names[i] for i in plist]
+        hist = self._captures % self.histogram_every == 0
+        self._captures += 1
+        world = _world()
+        rows = 3 + (3 if self.level >= 2 else 0)
+        noise = state.primary and self.level >= 3
+        device = _device_of(self.params[plist[0]] if plist else None)
+        pieces = _Pieces()
+        dists = S.Distributions(self.sample_size, self._generator)
+        with torch.no_grad():
+            ok = self._fault is None and not self._closing and state.w_sums is not None
+            local: List[Any] = []
+            present: Dict[str, List[int]] = {}
+            weights: List[Any] = []
+            grads: List[Any] = []
+            deltas: List[Any] = []
+            micro = len(self._micro) if noise else 0
+            if ok:
+                try:
+                    params = [self.params[i] for i in plist]
+                    weights = [S.local(p) for p in params]
+                    sizes = [int(w.numel()) for w in weights]
+                    grads = [S.local(p.grad) if p.grad is not None else None for p in params]
+                    deltas = self._deltas(optimizer, state, plist, weights, grads)
+                    local = [S.sums(grads, sizes), S.sums(deltas, sizes), state.w_sums]
+                    if self.level >= 2:
+                        extra, present = self._optimizer_rows(optimizer, plist, device)
+                        local.extend(extra)
+                    if noise:
+                        local.append(self._micro_small(micro, device))
+                    local = [t.to(device=device, dtype=torch.float64) for t in local]
+                except Exception as exc:  # noqa: BLE001 - said in the flags; the reduction still happens
+                    self._fault, ok = exc, False
+                    warn_once(f"torch-capture:{id(self)}", "Kaimei: per-layer capture stops on every rank after an error: %s", exc)
+            if not ok:
+                local = [torch.zeros((count, 4), dtype=torch.float64, device=device) for _ in range(rows)]
+                if noise:
+                    local.append(torch.zeros(1, dtype=torch.float64, device=device))
+                micro = 0
+            wanted = self.governor.take_vote() if ok else None
+            flags = torch.tensor(
+                [1.0 if ok else 0.0, 1.0 if wanted == "slow" else 0.0, 1.0 if wanted == "fast" else 0.0, micro, micro * micro],
+                dtype=torch.float64,
+                device=device,
+            )
+            totals = _all_reduce_sum(local + [flags])
+            agreed = totals[-1]
+            if ok:
+                try:
+                    self._read_totals(pieces, names, totals, present, rows, noise, micro, state)
+                except Exception as exc:  # noqa: BLE001 - the distributions' reductions still happen, flagged
+                    self._fault, ok = exc, False
+            faults = torch.zeros(1, dtype=torch.float64, device=device)
+            if self.level >= 2:
+                faults = self._distributions_together(pieces, names, weights, grads, deltas, hist, ok, device)
+            verdict = torch.cat([agreed[:3], faults.reshape(1), torch.full((1,), float(world), dtype=torch.float64, device=device)])
+            self._keep_verdict(verdict)
+            # No collective from here on: what this rank adds of its own.
+            if ok:
+                try:
+                    if state.primary and self.level >= 2:
+                        self._activations(pieces, dists)
+                    if state.primary and self.level >= 3:
+                        self._examples(pieces, dists, hist)
+                    for key, values, with_hist in dists.finish():
+                        pieces.dist(key, values, with_hist)
+                except Exception as exc:  # noqa: BLE001
+                    self._fault, ok = exc, False
+            if self.emits and ok:
+                # Read first on the journal thread: a capture any rank failed is recorded nowhere.
+                pieces.layout.insert(0, ("verdict", micro))
+                pieces.tensors.insert(0, torch.cat([verdict, agreed[3:5]]))
+        if self.emits and ok:
+            self._send(pieces, state.step, state.when)
+
+    def _read_totals(
+        self, pieces: _Pieces, names: List[str], totals: List[Any], present: Dict[str, List[int]], rows: int, noise: bool, micro: int, state: _OptState
+    ) -> None:
+        """The whole-tensor numbers from a capture's sums over every rank, as pieces."""
+        torch = _torch()
+        g_norm, g_zero, g_bad = S.finish(totals[0])
+        u_norm, _u_zero, _u_bad = S.finish(totals[1])
+        w_norm, _w_zero, w_bad = S.finish(totals[2])
+        ratio = torch.where(w_norm > 0, u_norm / w_norm.clamp_min(1e-300), torch.full_like(u_norm, float("nan")))
+        pieces.matrix("layers/grad_norm", names, g_norm)
+        pieces.matrix("layers/weight_norm", names, w_norm)
+        pieces.matrix("layers/update_ratio", names, ratio)
+        pieces.matrix("layers/grad_zero_frac", names, g_zero)
+        pieces.matrix("layers/nonfinite", names, g_bad + w_bad)
+        if self._should_log_grad_norm():
+            pieces.scalar("opt/grad_norm", torch.sqrt((g_norm**2).sum()))
+        if self.level >= 2:
+            first, second, effective = totals[3], totals[4], totals[5]
+            for key, total, measure in (("layers/adam_m_norm", first, "m"), ("layers/adam_v_norm", second, "v")):
+                if present.get(measure):
+                    keep = present[measure]
+                    pieces.matrix(key, [names[k] for k in keep], torch.sqrt(total[keep, 0]))
+            if present.get("lr"):
+                keep = present["lr"]
+                pieces.matrix("layers/eff_lr", [names[k] for k in keep], effective[keep, 0] / effective[keep, 1].clamp_min(1.0))
+            if self.scaler is not None and getattr(self.scaler, "_scale", None) is not None:
+                pieces.scalar("opt/loss_scale", self.scaler._scale.reshape(()).to(torch.float64))
+        if noise and micro >= 2:
+            # Rank 0 records it when every rank counted the same micro-batches (checked from the flags).
+            found = self._noise_update(micro, totals[rows][0], totals[0][:, 0].sum(), state.step, state.when, checked=True)
+            if found is not None:
+                pieces.layout.extend(found.layout)
+                pieces.tensors.extend(found.tensors)
+
+    def _keep_verdict(self, verdict: Any) -> None:
+        """Start copying the capture's verdict to the host; the next capture reads it (see _settle)."""
+        torch = _torch()
+        if verdict.is_cuda:
+            host = torch.empty(verdict.shape, dtype=torch.float64, pin_memory=True)
+            host.copy_(verdict, non_blocking=True)
+            event = torch.cuda.Event()
+            event.record()
+            self._verdict = (host, event)
+        else:
+            self._verdict = (verdict.clone(), None)
+
+    def _distributions_together(
+        self, pieces: _Pieces, names: List[str], weights: List[Any], grads: List[Any], deltas: List[Any], hist: bool, ok: bool, device: Any
+    ) -> Any:
+        """Sharded distributions: extremes agreed by one max-reduction, then fine histograms over the agreed edges
+        added up by one sum-reduction. Both are issued on every rank whatever happened on it (a failure sends
+        values that change nothing and raises the fault flag). Returns the faults, summed over ranks."""
+        torch = _torch()
+        width = 3 * len(names)
+        failed = 0.0 if ok else 1.0
+        flat = [t for tensors in (grads, weights, deltas) for t in tensors] if ok else []
+        extreme = torch.full((width, 2), float("-inf"), dtype=torch.float64, device=device)
+        if ok:
+            try:
+                extreme = S.extremes(flat).to(device)
+            except Exception as exc:  # noqa: BLE001
+                failed = 1.0
+                self._fault = self._fault or exc
+        reduced = torch.cat([extreme.reshape(-1), torch.full((1,), failed, dtype=torch.float64, device=device)])
+        _all_reduce_max([reduced])  # in place
+        extreme = reduced[:-1].reshape(width, 2)
+        counts = torch.zeros((width, S.FINE_BINS), dtype=torch.float64, device=device)
+        if ok and not failed:
+            try:
+                lo, hi = S.edges_from(extreme)
+                counts = torch.stack([S.histogram(t, lo[i], hi[i], S.FINE_BINS) for i, t in enumerate(flat)]).to(device)
+            except Exception as exc:  # noqa: BLE001
+                failed = 1.0
+                self._fault = self._fault or exc
+        (summed,) = _all_reduce_sum([torch.cat([counts.reshape(-1), torch.full((1,), failed, dtype=torch.float64, device=device)])])
+        faults = reduced[-1:] + summed[-1:]
+        counts = summed[:-1].reshape(width, S.FINE_BINS)
+        if ok:
+            position = 0
+            for kind, tensors in (("grad", grads), ("weight", weights), ("update", deltas)):
+                for name, tensor in zip(names, tensors):
+                    if tensor is not None:
+                        pieces.sharded_dist(f"dist/{kind}/{name}", torch.cat([extreme[position], counts[position]]), hist)
+                    position += 1
+        return faults
+
+    def _optimizer_rows(self, optimizer: Any, plist: List[int], device: Any) -> Tuple[List[Any], Dict[str, List[int]]]:
+        """:meth:`_optimizer_state` as three ``(T, 4)`` blocks with a row for every captured tensor, whatever this
+        rank's optimizer state holds (a missing one is zeros): the same layout on every rank. With them, which rows
+        this rank has each measure for (``m``, ``v``, ``lr``), for rank 0's records."""
+        torch = _torch()
+        group_of = {id(p): group for group in optimizer.param_groups for p in group["params"]}
+        count = len(plist)
+        first: List[Any] = [None] * count
+        second: List[Any] = [None] * count
+        effective = torch.zeros((count, 4), dtype=torch.float64, device=device)
+        present: Dict[str, List[int]] = {"m": [], "v": [], "lr": []}
+        totals: List[Any] = []
+        for k, i in enumerate(plist):
+            p = self.params[i]
+            group = group_of.get(id(p))
+            if group is None:
+                continue
+            st = (optimizer.state.get(p) if hasattr(optimizer, "state") else None) or {}
+            m = st.get("exp_avg", st.get("momentum_buffer"))
+            v = st.get("exp_avg_sq", st.get("square_avg"))
+            if hasattr(m, "detach"):
+                first[k] = S.local(m)
+                present["m"].append(k)
+            if hasattr(v, "detach"):
+                second[k] = S.local(v)
+                present["v"].append(k)
+            lr = group.get("lr")
+            if lr is None:
+                continue
+            if "exp_avg_sq" in st and "betas" in group:
+                v_local = S.local(st.get("max_exp_avg_sq") if group.get("amsgrad") else st["exp_avg_sq"])
+                beta1, beta2 = group["betas"]
+                step = _number(st.get("step", 1))
+                values = (lr / (1 - beta1**step)) / (v_local.sqrt() / ((1 - beta2**step) ** 0.5) + group.get("eps", 1e-8))
+                total, elements = values.sum(), float(values.numel())
+            elif "square_avg" in st:
+                values = lr / (S.local(st["square_avg"]).sqrt() + group.get("eps", 1e-8))
+                total, elements = values.sum(), float(values.numel())
+            else:
+                elements = float(S.local(p).numel())
+                total = torch.as_tensor(float(lr) * elements, dtype=torch.float64)
+            totals.append((k, total, elements))
+            present["lr"].append(k)
+        if totals:
+            index = torch.tensor([k for k, _t, _e in totals], device=device)
+            effective[index, 0] = torch.stack([torch.as_tensor(t, device=device).to(torch.float64) for _k, t, _e in totals])
+            effective[index, 1] = torch.tensor([e for _k, _t, e in totals], dtype=torch.float64, device=device)
+
+        def block(tensors: List[Any]) -> Any:
+            if any(t is not None for t in tensors):
+                return S.sums(tensors).to(device)
+            return torch.zeros((count, 4), dtype=torch.float64, device=device)
+
+        return [block(first), block(second), effective], present
+
+    def _micro_small(self, micro: int, device: Any) -> Any:
+        """This rank's share of the noise scale's micro-batch term (``n² · mean |g_i|²`` over its shards), which adds
+        up over ranks; zero without gradient accumulation (the two-step estimate would need a collective between
+        captures, which sharded parameters never get)."""
+        torch = _torch()
+        if micro < 2:
+            if self.emits and not self._noise_unit_said:
+                warn_once(
+                    f"noise-sharded:{id(self)}",
+                    "Kaimei: with sharded parameters the gradient noise scale needs gradient accumulation (several "
+                    "backward passes per step); without it, it is left out.",
+                )
+            return torch.zeros(1, dtype=torch.float64, device=device)
+        values = [self._micro[i] for i in sorted(self._micro)]
+        return ((micro * micro) * torch.stack(values).mean()).reshape(1).to(device=device, dtype=torch.float64)
 
     def _should_log_grad_norm(self) -> bool:
         run = self.run
@@ -572,37 +934,19 @@ class TorchEngine:
 
     def _distributions(
         self,
-        pieces: _Pieces,
         dists: Any,
         names: List[str],
         weights: List[Any],
         grads: List[Any],
         deltas: List[Any],
         hist: bool,
-        sharded: bool,
     ) -> None:
-        torch = _torch()
-        kinds = (("grad", grads), ("weight", weights), ("update", deltas))
-        if not sharded:
-            for kind, tensors in kinds:
-                for name, tensor in zip(names, tensors):
-                    if tensor is not None:
-                        dists.add(f"dist/{kind}/{name}", tensor, hist)
-            return
-        # Sharded: extremes agreed by one max-reduction, then fine histograms added up by one sum-reduction.
-        flat = [t for _kind, tensors in kinds for t in tensors]
-        extreme = S.extremes(flat)
-        _all_reduce_max([extreme])
-        lo, hi = S.edges_from(extreme)
-        counts = torch.stack([S.histogram(t, lo[i], hi[i], S.FINE_BINS) for i, t in enumerate(flat)])
-        _all_reduce_sum([counts])
-        position = 0
-        for kind, tensors in kinds:
+        """This rank's tensors' distributions, from samples (sharded ones captured together: see
+        :meth:`_distributions_together`)."""
+        for kind, tensors in (("grad", grads), ("weight", weights), ("update", deltas)):
             for name, tensor in zip(names, tensors):
                 if tensor is not None:
-                    row = torch.cat([extreme[position], counts[position]])
-                    pieces.sharded_dist(f"dist/{kind}/{name}", row, hist)
-                position += 1
+                    dists.add(f"dist/{kind}/{name}", tensor, hist)
 
     # --- activations, attention, batch norm (detail="full") ---------------------------------------------------------
 
@@ -626,7 +970,7 @@ class TorchEngine:
         return [found[i] for i in chosen]
 
     def _arm(self) -> None:
-        if self._armed or self._closed:
+        if self._armed or self._closed or self._closing or self._failed:
             return
         self._armed = True
         self._acts.clear()
@@ -889,15 +1233,14 @@ class TorchEngine:
 
     def _noise_scale(self, optimizer: Any, state: _OptState, grads: List[Any], g_sums: Any) -> None:
         """McCandlish et al. (2018): from micro-batch and whole-batch gradient norms. With gradient accumulation the
-        micro-batches of this step are used; otherwise this step's and the next one's gradients."""
+        micro-batches of this step are used; otherwise this step's and the next one's gradients. This rank's own
+        numbers (sharded parameters captured together take the micro-batch terms in their all-reduce instead)."""
         torch = _torch()
         micro = [self._micro[i] for i in sorted(self._micro)]
         if len(micro) >= 2:
             n = len(micro)
             small = (n * n) * torch.stack(micro).mean()
-            if self.mode == "sharded":
-                (small,) = _all_reduce_sum([small.reshape(1)])
-            big = g_sums[:, 0].sum()  # already whole-tensor numbers
+            big = g_sums[:, 0].sum()
             self._noise_update(n, small, big, state.step, state.when)
             return
         state.noise_prev = [g.detach().clone() if g is not None else None for g in grads]
@@ -917,11 +1260,9 @@ class TorchEngine:
             if not hasattr(s1, "to"):
                 return
             small = (s1 + s2) / 2
-            if self.mode == "sharded":
-                small, both = _all_reduce_sum([small.reshape(1), both.reshape(1)])
         self._noise_update(2, small, both, state.noise_step + 1, now_ms())
 
-    def _noise_update(self, n: int, small: Any, big: Any, step: int, when: int) -> None:
+    def _noise_update(self, n: int, small: Any, big: Any, step: int, when: int, checked: bool = False) -> Optional[_Pieces]:
         """Keep running averages of the noise and of the squared true gradient, and record their ratio. ``small``
         and ``big`` are whole-model numbers (already summed over shards)."""
         size = self._example[1] if self._example is not None else None
@@ -934,8 +1275,12 @@ class TorchEngine:
         b = float(size or 1)
         pieces = _Pieces()
         pieces.raw(("noise", n, b), _torch().stack([small.reshape(()).to(_torch().float64), big.reshape(()).to(_torch().float64)]))
+        if checked:
+            # Inside a capture together: it goes with the capture's pieces, after its verdict.
+            return pieces
         if self.emits:
             self._send(pieces, step, when)
+        return None
 
     # --- reaching the run ------------------------------------------------------------------------------------------
 
@@ -965,8 +1310,18 @@ class TorchEngine:
     def _read(self, values: List[float], layout: List[Tuple[Any, ...]], step: int, when: int) -> Dict[str, list]:
         out: Dict[str, list] = {"matrices": [], "dists": [], "scalars": [], "events": []}
         at = 0
+        same_micro = True
         for entry in layout:
             tag = entry[0]
+            if tag == "verdict":
+                # A capture of sharded parameters: kept only when every rank's went well.
+                ok, _slow, _fast, faults, world, micro_sum, micro_squares = values[at : at + 7]
+                at += 7
+                if ok < world or faults > 0:
+                    return {"matrices": [], "dists": [], "scalars": [], "events": []}
+                micro = entry[1]
+                same_micro = micro_sum == world * micro and micro_squares == world * micro * micro
+                continue
             if tag == "m":
                 width = len(entry[2])
                 out["matrices"].append((entry[1], entry[2], step, when, values[at : at + width]))
@@ -1018,6 +1373,8 @@ class TorchEngine:
                 n, b = entry[1], entry[2]
                 small, big = values[at], values[at + 1]
                 at += 2
+                if not same_micro:
+                    continue  # the ranks counted different micro-batches: their terms don't add up
                 noise = b * n * (small - big) / (n - 1)
                 true = (n * big - small) / (n - 1)
                 with self._lock:
@@ -1032,8 +1389,20 @@ class TorchEngine:
     # --- the end ----------------------------------------------------------------------------------------------------
 
     def close(self) -> None:
-        if self._closed:
+        if self._closed or self._closing:
             return
+        if self._collective and not self._failed:
+            # The other ranks' next capture all-reduces with this one: it stays for that one, sending zeros and
+            # saying it stops, and every rank stops there (see _settle).
+            self._closing = True
+            self._disarm()
+            self._summarise()
+            self.emits = False
+            return
+        self._summarise()
+        self._close_now()
+
+    def _close_now(self) -> None:
         self._closed = True
         self._disarm()
         while self._handles:
@@ -1042,6 +1411,8 @@ class TorchEngine:
                 handle.remove()
             except Exception:  # noqa: BLE001
                 pass
+
+    def _summarise(self) -> None:
         if self.emits and self.governor.captures:
             try:
                 self.run.summary.update(
@@ -1072,14 +1443,60 @@ def _rank() -> int:
         return 0
 
 
+def _world() -> int:
+    try:
+        import torch.distributed as dist
+
+        return int(dist.get_world_size()) if dist.is_available() and dist.is_initialized() else 1
+    except Exception:  # noqa: BLE001
+        return 1
+
+
+def _device_of(param: Any) -> Any:
+    torch = _torch()
+    try:
+        return S.local(param).device if param is not None else torch.device("cpu")
+    except Exception:  # noqa: BLE001
+        return torch.device("cpu")
+
+
+_slots: Dict[Tuple[int, str], int] = {}
+_slots_lock = threading.Lock()
+
+
+def _slot(names: Sequence[str], depth: int) -> Tuple[str, str]:
+    """Where in the job's store the ranks' engines for one model agree (each rank's k-th engine for these tensor
+    names: the ranks make theirs in the same order), and what each rank says there: the level and the tensors,
+    which fix the size of every collective."""
+    digest = hashlib.sha1("\n".join(names).encode("utf-8")).hexdigest()[:16]
+    with _slots_lock:
+        key = (_rank(), digest)
+        seen = _slots.get(key, 0)
+        _slots[key] = seen + 1
+    return f"{digest}/{seen}", f"{depth}:{len(names)}:{digest}"
+
+
+def _on_backend(flat: Any) -> Any:
+    """``flat`` where the default process group's backend reduces it (NCCL only takes CUDA tensors: CPU-offloaded
+    parameters' sums go to the current GPU for the collective)."""
+    torch = _torch()
+    import torch.distributed as dist
+
+    if not flat.is_cuda and torch.cuda.is_available() and str(dist.get_backend()) == "nccl":
+        return flat.to(torch.device("cuda", torch.cuda.current_device()))
+    return flat
+
+
 def _all_reduce_sum(tensors: List[Any]) -> List[Any]:
     """Sum each tensor over every rank, in one collective (the tensors are packed together and unpacked)."""
     torch = _torch()
     import torch.distributed as dist
 
     shapes = [t.shape for t in tensors]
-    flat = torch.cat([t.reshape(-1).to(torch.float64) for t in tensors])
+    device = tensors[0].device
+    flat = _on_backend(torch.cat([t.reshape(-1).to(torch.float64) for t in tensors]))
     dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+    flat = flat.to(device)
     out, at = [], 0
     for shape, tensor in zip(shapes, tensors):
         count = int(tensor.numel())
@@ -1088,17 +1505,23 @@ def _all_reduce_sum(tensors: List[Any]) -> List[Any]:
     return out
 
 
-def _all_reduce_max(tensors: List[Any]) -> None:
+def _all_reduce_max(tensors: List[Any]) -> List[Any]:
+    """Each tensor's elementwise maximum over every rank, in one collective; also written back into ``tensors``."""
     torch = _torch()
     import torch.distributed as dist
 
-    flat = torch.cat([t.reshape(-1) for t in tensors])
+    device = tensors[0].device
+    flat = _on_backend(torch.cat([t.reshape(-1) for t in tensors]))
     dist.all_reduce(flat, op=dist.ReduceOp.MAX)
-    at = 0
+    flat = flat.to(device)
+    out, at = [], 0
     for tensor in tensors:
         count = int(tensor.numel())
-        tensor.copy_(flat[at : at + count].reshape(tensor.shape))
+        part = flat[at : at + count].reshape(tensor.shape)
+        tensor.copy_(part)
+        out.append(part)
         at += count
+    return out
 
 
 def _number(value: Any) -> Any:
@@ -1259,6 +1682,52 @@ def _mha_entropy(module: Any, args: Any, kwargs: Any) -> Any:
         return torch.nanmean(entropy.transpose(0, 1).reshape(heads, -1), dim=1).to(torch.float64)
 
 
+# --- ranks that record nothing ---------------------------------------------------------------------------------------------
+
+
+class _Quiet:
+    """The run of an engine on a rank that records nothing: it only takes part in a sharded model's collectives."""
+
+    def __init__(self, detail: Optional[str]) -> None:
+        self.detail = detail
+        self.step = 0
+        self._driver: Optional[str] = None
+        self.finished = False
+        self._user_keys: set = set()
+        self._clip_seen = False
+        self._batch_ids: Any = None
+        self.config: Dict[str, Any] = {}
+        self.summary: Dict[str, Any] = {}
+
+    def event(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def define(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def _capture(self, resolve: Any) -> None:
+        pass
+
+
+def participant(model: Any, detail: Optional[str] = None, **options: Any) -> Optional["TorchEngine"]:
+    """For a rank that keeps no run while rank 0 records (the Hugging Face and Lightning adapters): an engine for a
+    model with sharded parameters that records nothing and only takes part in each capture's collectives, so rank
+    0's capture never waits alone. None for any other model (plain data parallelism needs nothing from the other
+    ranks), or at ``detail="metrics"``. Its ``close()`` ends it."""
+    if model is None or not hasattr(model, "named_parameters") or level(detail) < 1:
+        return None
+    try:
+        engine = TorchEngine(_Quiet(detail), model, None, detail=detail, **options)
+    except Exception:  # noqa: BLE001
+        log.debug("Kaimei: a rank's part in the capture couldn't start.", exc_info=True)
+        return None
+    if engine.mode != "sharded":
+        engine.close()
+        return None
+    engine.emits = False
+    return engine
+
+
 # --- plain loops under autolog ---------------------------------------------------------------------------------------------
 
 _decided: "weakref.WeakKeyDictionary[Any, weakref.WeakSet]" = weakref.WeakKeyDictionary()
@@ -1342,4 +1811,4 @@ def find_model(optimizer: Any) -> Any:
     return best
 
 
-__all__ = ["EXAMPLE_LOSSES", "TorchEngine", "autolog_pre_step", "find_model"]
+__all__ = ["EXAMPLE_LOSSES", "TorchEngine", "autolog_pre_step", "find_model", "participant"]

@@ -210,6 +210,7 @@ def test_sharded_engine_with_a_simulated_all_reduce(tmp_path: Path, monkeypatch:
 
     monkeypatch.setattr(T, "_all_reduce_sum", all_reduce_sum)
     monkeypatch.setattr(T, "_all_reduce_max", all_reduce_max)
+    monkeypatch.setattr(T, "_world", lambda: world)
     torch.manual_seed(0)
     model = torch.nn.Sequential(torch.nn.Linear(6, 9), torch.nn.ReLU(), torch.nn.Linear(9, 3)).double()
     names = [n for n, _p in model.named_parameters()]
@@ -222,7 +223,7 @@ def test_sharded_engine_with_a_simulated_all_reduce(tmp_path: Path, monkeypatch:
         mine = [torch.nn.Parameter(p.detach().reshape(-1).chunk(world)[rank].clone()) for p in model.parameters()]
         optimizer = torch.optim.SGD(mine, lr=0.1, momentum=0.9)
         engine = T.TorchEngine(sharded, None, optimizer, named=list(zip(names, mine)), detail="full")
-        engine.mode, engine.emits = "sharded", rank == 0
+        engine.mode, engine.emits, engine._collective = "sharded", rank == 0, True  # the ranks agreed (see _agree)
         shards.append(mine)
         optimizers.append(optimizer)
     generator = torch.Generator().manual_seed(1)

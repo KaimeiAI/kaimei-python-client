@@ -868,3 +868,333 @@ def test_ranks_with_nothing_to_share_an_id_by_keep_their_journals_local(tmp_path
     assert zero[0] != one[0]
     assert zero[1] == "live" and one[1] == "offline"  # no second run in Kaimei
     assert "Pass the same id=" in err1
+
+
+# --- 1. sharded parameters: a collective only when every rank issues it ---------------------------------------------
+
+
+class _Ranks:
+    """``torch.distributed`` for threads that stand for ranks: ``all_reduce`` matched by call order, as NCCL matches
+    it (the k-th call of rank 0 with the k-th of rank 1), failing loudly when a call is never joined (a hang) or the
+    ranks' calls differ; the job's store is a real ``TCPStore``, each rank with a connection of its own."""
+
+    def __init__(self, world: int = 2, wait: float = 8.0) -> None:
+        import datetime
+        import threading
+
+        import torch
+
+        self.world = world
+        self.wait = wait
+        self.cond = threading.Condition()
+        self.slots: Dict[int, Dict[int, Any]] = {}
+        self.calls = [0] * world
+        self.local = threading.local()
+        timeout = datetime.timedelta(seconds=30)
+        self.server = torch.distributed.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False, use_libuv=False, timeout=timeout)
+        self.kaimei_calls = [0] * world
+
+    def store(self) -> Any:
+        import datetime
+
+        import torch
+
+        if getattr(self.local, "store", None) is None:
+            timeout = datetime.timedelta(seconds=30)
+            self.local.store = torch.distributed.TCPStore("127.0.0.1", self.server.port, is_master=False, use_libuv=False, timeout=timeout)
+        return self.local.store
+
+    def rank(self) -> int:
+        return getattr(self.local, "rank", 0)
+
+    def all_reduce(self, tensor: Any, op: Any = None, **_kwargs: Any) -> None:
+        import sys
+
+        import torch
+
+        rank = self.rank()
+        frame, mine = sys._getframe(1), False
+        while frame is not None:
+            mine = mine or "internals_torch" in frame.f_code.co_filename
+            frame = frame.f_back
+        with self.cond:
+            k = self.calls[rank]
+            self.calls[rank] += 1
+            self.kaimei_calls[rank] += int(mine)
+            slot = self.slots.setdefault(k, {})
+            slot[rank] = (mine, tuple(tensor.shape), tensor.detach().clone())
+            self.cond.notify_all()
+            if not self.cond.wait_for(lambda: len(slot) == self.world, timeout=self.wait):
+                raise TimeoutError(f"rank {rank}: collective #{k} ({'kaimei' if mine else 'training'}) was never joined")
+            kinds = {v[0] for v in slot.values()} | {v[1] for v in slot.values()}
+            if len(kinds) > 2:
+                raise RuntimeError(f"collective #{k} differs between ranks: {[(v[0], v[1]) for v in slot.values()]}")
+            stacked = torch.stack([slot[r][2] for r in range(self.world)])
+            maximum = op is not None and "MAX" in str(op).upper()
+            tensor.copy_(stacked.max(0).values if maximum else stacked.sum(0))
+
+    def patch(self, monkeypatch: Any) -> None:
+        import torch.distributed as dist
+
+        monkeypatch.setattr(dist, "is_available", lambda: True)
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "get_world_size", lambda *a, **k: self.world)
+        monkeypatch.setattr(dist, "get_rank", lambda *a, **k: self.rank())
+        monkeypatch.setattr(dist, "get_backend", lambda *a, **k: "gloo")
+        monkeypatch.setattr(dist, "all_reduce", self.all_reduce)
+        monkeypatch.setattr(dist.distributed_c10d, "_get_default_store", self.store)
+
+    def run(self, work: Any, *args: Any) -> Dict[int, Any]:
+        """``work(rank, *args)`` on a thread per rank; each rank's result or exception."""
+        import threading
+
+        results: Dict[int, Any] = {}
+
+        def main(rank: int) -> None:
+            self.local.rank = rank
+            try:
+                results[rank] = work(rank, *args)
+            except BaseException as exc:  # noqa: BLE001
+                results[rank] = exc
+
+        threads = [threading.Thread(target=main, args=(rank,)) for rank in range(self.world)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(120)
+        return results
+
+
+def _fsdp_model(torch: Any, seed: int) -> Any:
+    class FSDPSequential(torch.nn.Sequential):
+        """What FSDP2's fully_shard makes of an nn.Sequential (it renames the class FSDP<Name>)."""
+
+    torch.manual_seed(seed)
+    return FSDPSequential(torch.nn.Linear(16, 32), torch.nn.ReLU(), torch.nn.Linear(32, 4))
+
+
+def _train_ranked(torch: Any, dist: Any, model: Any, optimizer: Any, steps: int, every: Any = None) -> None:
+    x, y = torch.randn(64, 16), torch.randint(0, 4, (64,))
+    for step in range(1, steps + 1):
+        optimizer.zero_grad()
+        torch.nn.functional.cross_entropy(model(x), y).backward()
+        # The training's own collective each step (FSDP's gradient reduce-scatter, here an all-reduce).
+        dist.all_reduce(torch.cat([p.grad.reshape(-1) for p in model.parameters()]))
+        optimizer.step()
+        if every is not None:
+            every(step)
+
+
+@pytest.fixture
+def ranks(monkeypatch: Any) -> Any:
+    torch = pytest.importorskip("torch")
+    from kaimei.train.capture import internals_torch as T
+
+    # (ANSWER_WAIT stays 30 s: a rank waiting for rank 0's answer must hear it at once, well within the 8 s after
+    # which a collective counts as never joined.)
+    monkeypatch.setattr(T, "JOIN_WAIT", 1.0, raising=False)
+    monkeypatch.setattr(T, "_slots", {}, raising=False)  # each rank counts its engines afresh, as a job's processes do
+    simulated = _Ranks()
+    simulated.patch(monkeypatch)
+    yield simulated
+    del torch
+
+
+def test_rank_0_watching_alone_never_waits_in_a_collective(tmp_path: Path, ranks: Any, caplog: Any) -> None:
+    """Hugging Face's and Lightning's adapters watched on rank 0 only: its capture's all-reduce, which rank 1 never
+    issued, waited forever (NCCL). The ranks now agree first; rank 0 alone records its own shards, with no
+    collective, and says so once."""
+    import torch
+    import torch.distributed as dist
+
+    caplog.set_level(logging.WARNING, logger="kaimei")
+
+    def work(rank: int) -> Any:
+        model = _fsdp_model(torch, rank)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+        engine = None
+        if rank == 0:
+            run = kaimei.init(project="p", dir=tmp_path / f"rank{rank}", sync="offline", rank=0, world_size=2, make_current=False, **OPTIONS)
+            engine = run.watch(model, optimizer)
+        _train_ranked(torch, dist, model, optimizer, 30)
+        if engine is not None:
+            engine.run.finish()
+            return engine._collective, engine.governor.captures
+        return None
+
+    results = ranks.run(work)
+    assert results[0] == (False, 3) and results[1] is None  # captures at updates 1, 10 and 20
+    assert ranks.kaimei_calls == [0, 0]
+    assert any("covers its own shards only" in r.getMessage() for r in caplog.records)
+    from kaimei.train.export import read_journals
+    from kaimei.train.journal import find_journals
+
+    layers = read_journals(find_journals(tmp_path / "rank0"))["layers"]
+    assert sum(len(m["step"]) for m in layers if m["key"] == "layers/grad_norm") == 3  # rank 0's own shards
+
+
+def test_ranks_change_pace_together(tmp_path: Path, ranks: Any, monkeypatch: Any) -> None:
+    """Each rank's governor moved only its own schedule: when rank 0's captures cost more, it slowed down alone and
+    the ranks' all-reduces parted (a hang). Votes now travel in the capture's all-reduce: every rank slows down at
+    the same capture."""
+    import torch
+    import torch.distributed as dist
+
+    from kaimei.train.capture import internals as I
+
+    original = I.Governor.captured
+
+    def skewed(self: Any, seconds: float, n: int, act: bool = True) -> Any:
+        return original(self, seconds * (1000.0 if ranks.rank() == 0 else 0.0), n, act)
+
+    monkeypatch.setattr(I.Governor, "captured", skewed)
+    factors: Dict[int, list] = {0: [], 1: []}
+
+    def work(rank: int) -> Any:
+        model = _fsdp_model(torch, rank)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+        run = kaimei.init(project="p", dir=tmp_path / f"rank{rank}", sync="offline", rank=rank, world_size=2, make_current=False, id=f"run_rank{rank}abcd", **OPTIONS)
+        engine = run.watch(model, optimizer)
+        _train_ranked(torch, dist, model, optimizer, 160, lambda step: factors[rank].append(engine.schedule.factor))
+        run.finish()
+        return engine._collective
+
+    results = ranks.run(work)
+    assert results == {0: True, 1: True}, results
+    assert factors[0] == factors[1] and factors[0][-1] > 1  # slowed down, together, step for step
+    assert ranks.calls[0] == ranks.calls[1]
+
+
+def test_an_error_on_one_rank_stops_every_rank_together(tmp_path: Path, ranks: Any, monkeypatch: Any) -> None:
+    import torch
+    import torch.distributed as dist
+
+    from kaimei.train.capture import internals_torch as T
+
+    original = T.TorchEngine._deltas
+    seen = {"captures": 0}
+
+    def failing(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if ranks.rank() == 1:
+            seen["captures"] += 1
+            if seen["captures"] == 3:
+                raise RuntimeError("out of memory (a test)")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(T.TorchEngine, "_deltas", failing)
+
+    def work(rank: int) -> Any:
+        model = _fsdp_model(torch, rank)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+        run = kaimei.init(project="p", dir=tmp_path / f"rank{rank}", sync="offline", rank=rank, world_size=2, make_current=False, id=f"run_rank{rank}abcd", **OPTIONS)
+        engine = run.watch(model, optimizer, detail="full")
+        _train_ranked(torch, dist, model, optimizer, 60)
+        run.finish()
+        return engine._failed, engine.governor.captures
+
+    results = ranks.run(work)
+    assert all(not isinstance(r, BaseException) for r in results.values()), results
+    assert results[0][0] and results[1][0]  # both stopped
+    assert ranks.calls[0] == ranks.calls[1]
+    from kaimei.train.export import read_journals
+    from kaimei.train.journal import find_journals
+
+    layers = read_journals(find_journals(tmp_path / "rank0"))["layers"]
+    assert sum(len(m["step"]) for m in layers if m["key"] == "layers/grad_norm") == 2  # not the failed third one
+
+
+def test_a_run_finished_on_one_rank_takes_part_until_every_rank_stops(tmp_path: Path, ranks: Any) -> None:
+    import torch
+    import torch.distributed as dist
+
+    def work(rank: int) -> Any:
+        model = _fsdp_model(torch, rank)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+        run = kaimei.init(project="p", dir=tmp_path / f"rank{rank}", sync="offline", rank=rank, world_size=2, make_current=False, id=f"run_rank{rank}abcd", **OPTIONS)
+        engine = run.watch(model, optimizer)
+
+        def maybe_finish(step: int) -> None:
+            if rank == 0 and step == 25:
+                run.finish()  # rank 0's script ends its run; training goes on
+
+        _train_ranked(torch, dist, model, optimizer, 80, maybe_finish)
+        run.finish()
+        return engine._failed or engine._closed
+
+    results = ranks.run(work)
+    assert results == {0: True, 1: True}, results
+    assert ranks.calls[0] == ranks.calls[1]
+
+
+def test_adapters_take_part_on_every_rank(tmp_path: Path, ranks: Any) -> None:
+    """The Hugging Face and Lightning adapters record on rank 0 only; on the other ranks they now start an engine
+    that only takes part in a sharded model's collectives, so rank 0's capture all-reduces with every rank."""
+    import types
+
+    import torch
+    import torch.distributed as dist
+
+    pytest.importorskip("transformers")
+    from kaimei.train.adapters.transformers import callback_class
+
+    def work(rank: int) -> Any:
+        model = _fsdp_model(torch, rank)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+        callback = callback_class()(project="p", dir=str(tmp_path / f"rank{rank}"), sync="offline", rank=rank, world_size=2, **OPTIONS)
+        state = types.SimpleNamespace(is_world_process_zero=rank == 0, global_step=0, epoch=0.0)
+        control = types.SimpleNamespace(should_training_stop=False)
+        callback.on_train_begin(None, state, control, model=model)
+        participant = getattr(callback, "_participant", None)
+        engine = None
+        if rank == 0:
+            from kaimei.train.capture.internals import ENGINES
+
+            engine = ENGINES.of(callback._run)[0]
+
+        def step_end(step: int) -> None:
+            state.global_step = step
+            callback.on_step_end(None, state, control, model=model)
+
+        _train_ranked(torch, dist, model, optimizer, 25, step_end)
+        callback.on_train_end(None, state, control, model=model)
+        return (engine or participant)._collective, participant is not None
+
+    results = ranks.run(work)
+    assert results == {0: (True, False), 1: (True, True)}, results
+    assert ranks.kaimei_calls[0] == ranks.kaimei_calls[1] > 0
+
+
+def test_lightning_takes_part_on_every_rank(tmp_path: Path, ranks: Any) -> None:
+    import types
+
+    import torch
+    import torch.distributed as dist
+
+    pytest.importorskip("lightning")
+    from kaimei.train.adapters.lightning import classes
+
+    callback_class = classes("lightning.pytorch")["KaimeiCallback"]
+
+    def work(rank: int) -> Any:
+        model = _fsdp_model(torch, rank)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+        run = None
+        if rank == 0:
+            run = kaimei.init(project="p", dir=tmp_path, sync="offline", rank=0, world_size=2, make_current=False, id="run_rank0lightning", **OPTIONS)
+        callback = callback_class(run=run)
+        trainer = types.SimpleNamespace(global_rank=rank, global_step=0, loggers=[], optimizers=[optimizer], sanity_checking=False)
+        callback.on_fit_start(trainer, model)
+        engine = callback._participant
+        if rank == 0:
+            from kaimei.train.capture.internals import ENGINES
+
+            engine = ENGINES.of(run)[0]
+        _train_ranked(torch, dist, model, optimizer, 25)
+        callback.on_fit_end(trainer, model)
+        if run is not None:
+            run.finish()
+        return engine._collective, callback._participant is None
+
+    results = ranks.run(work)
+    assert results == {0: (True, True), 1: (True, True)}, results
+    assert ranks.kaimei_calls[0] == ranks.kaimei_calls[1] > 0

@@ -1032,7 +1032,9 @@ An overhead governor compares each capture's cost with the step time, and past t
 (`overhead=0.03`) doubles the intervals (under a quarter of it, halves them again) and records a `governor` event;
 the first capture, which loads what later ones reuse, is left out. The run's summary says what capture cost.
 With data parallelism only rank 0 captures; with FSDP, FSDP2, tensor parallelism or ZeRO-3 each rank sums its shards
-and one all-reduce makes whole-tensor numbers. Keras models get the same with `kaimei.keras.instrument(model)` (by
+and one all-reduce makes whole-tensor numbers. That needs the model watched on every rank (the Hugging Face and
+Lightning adapters do it; in a loop of your own, call `run.watch` on every rank): the ranks agree at the first capture,
+and when one doesn't watch, no rank issues a collective and rank 0 records its own shards' numbers, saying so once. Keras models get the same with `kaimei.keras.instrument(model)` (by
 itself under autolog), and JAX with an Optax transformation that measures inside `jit`:
 
 ```python

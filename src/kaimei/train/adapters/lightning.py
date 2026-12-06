@@ -18,7 +18,7 @@ import sys
 from typing import Any, Dict, Mapping, Optional
 
 from .._util import json_safe
-from . import Patches, end_run, ensure_run, numeric
+from . import Patches, end_run, ensure_run, numeric, participate
 
 _patches = Patches()
 _classes: Dict[str, Any] = {}
@@ -115,6 +115,8 @@ def classes(module: str = "lightning.pytorch") -> Dict[str, Any]:
             super().__init__()
             self._run = run
             self._owned = False
+            #: On the other ranks: an engine taking part in a sharded model's captures (see adapters.participate).
+            self._participant: Any = None
 
         def _target(self, trainer: Any) -> Any:
             for logger in getattr(trainer, "loggers", None) or []:
@@ -126,6 +128,9 @@ def classes(module: str = "lightning.pytorch") -> Dict[str, Any]:
 
         def on_fit_start(self, trainer: Any, pl_module: Any) -> None:
             if getattr(trainer, "global_rank", 0) != 0:
+                # Rank 0 records, and a sharded model's captures all-reduce over every rank: this one takes part.
+                if self._participant is None:
+                    self._participant = participate(pl_module)
                 return
             run = self._target(trainer)
             if run is None:
@@ -175,7 +180,13 @@ def classes(module: str = "lightning.pytorch") -> Dict[str, Any]:
             run.event("eval", step=int(trainer.global_step), metrics=json_safe(_floats(metrics)))
             run._probe_hook("eval", pl_module, int(trainer.global_step))
 
+        def _leave(self) -> None:
+            if self._participant is not None:
+                self._participant.close()
+                self._participant = None
+
         def on_fit_end(self, trainer: Any, pl_module: Any) -> None:
+            self._leave()
             run = self._run
             if run is not None:
                 run._release_driver(DRIVER)
@@ -184,6 +195,7 @@ def classes(module: str = "lightning.pytorch") -> Dict[str, Any]:
                 self._owned = False
 
         def on_exception(self, trainer: Any, pl_module: Any, exception: BaseException) -> None:
+            self._leave()
             run = self._run
             if run is not None:
                 run._release_driver(DRIVER)

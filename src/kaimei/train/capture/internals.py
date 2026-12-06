@@ -135,6 +135,9 @@ class Governor:
         self.total_capture = 0.0
         self.captures = 0
         self.last_share: Optional[float] = None
+        #: What the last capture asked for when the ranks of sharded parameters decide together (see ``act``).
+        self.vote: Optional[str] = None
+        self._at = 0
 
     def step(self, seconds: float) -> None:
         """A step that captured nothing took ``seconds`` (from one optimizer step to the next)."""
@@ -143,9 +146,10 @@ class Governor:
         self.samples += 1
         self.step_time = seconds if self.step_time is None else 0.8 * self.step_time + 0.2 * seconds
 
-    def captured(self, seconds: float, n: int) -> Optional[Dict[str, Any]]:
+    def captured(self, seconds: float, n: int, act: bool = True) -> Optional[Dict[str, Any]]:
         """A capture at step ``n`` cost ``seconds``. Returns the governor event's payload when it changed the
-        schedule's pace."""
+        schedule's pace. With ``act=False`` (the ranks of sharded parameters, whose schedules must stay one) it only
+        notes what it would do, as :attr:`vote`, for the ranks to decide together (:meth:`decide`)."""
         self.captures += 1
         self.total_capture += seconds
         if self.captures == 1:
@@ -159,26 +163,46 @@ class Governor:
         interval = self.schedule.interval(n)
         share = self.capture_time / (interval * self.step_time)
         self.last_share = share
+        self._at = n
         if not self.enabled:
             return None
-        before = self.schedule.interval(n)
         if share > self.budget:
-            self.schedule.slow_down()
+            wanted: Optional[str] = "slow"
         elif share < self.budget / 4 and self.schedule.factor > 1:
             # Far under the budget: the steps got slower, or the schedule's own interval grew (every 10 steps up to
             # step 500, every 50 after, so a factor set early leaves captures 5 times sparser than the budget
             # allows). Halving keeps the share under half the budget, so it never swings back.
+            wanted = "fast"
+        else:
+            wanted = None
+        if not act:
+            self.vote = wanted
+            return None
+        return self.decide(wanted)
+
+    def take_vote(self) -> Optional[str]:
+        """The last capture's vote (``"slow"``, ``"fast"`` or None), handed over once."""
+        vote, self.vote = self.vote, None
+        return vote
+
+    def decide(self, wanted: Optional[str]) -> Optional[Dict[str, Any]]:
+        """Slow down (``"slow"``) or speed up (``"fast"``), with the governor event's payload; None for no change."""
+        before = self.schedule.interval(self._at)
+        if wanted == "slow":
+            self.schedule.slow_down()
+        elif wanted == "fast" and self.schedule.factor > 1:
             self.schedule.speed_up()
         else:
             return None
+        share = self.last_share
         return {
-            "overhead": round(share, 5),
+            "overhead": None if share is None else round(share, 5),
             "budget": self.budget,
             "interval_before": before,
-            "interval": self.schedule.interval(n),
+            "interval": self.schedule.interval(self._at),
             "every": self.schedule.every * self.schedule.factor,
-            "capture_seconds": round(self.capture_time, 6),
-            "step_seconds": round(self.step_time, 6),
+            "capture_seconds": None if self.capture_time is None else round(self.capture_time, 6),
+            "step_seconds": None if self.step_time is None else round(self.step_time, 6),
         }
 
     def share(self) -> Optional[float]:

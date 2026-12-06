@@ -239,6 +239,24 @@ def ensure_run(framework: str, **options: Any) -> Tuple[Any, bool]:
         return None, False
 
 
+def participate(model: Any, options: Optional[Dict[str, Any]] = None) -> Any:
+    """On a rank whose adapter keeps no run while rank 0 records (Hugging Face, Lightning): an engine that takes part
+    in a sharded model's per-capture collectives (FSDP, ZeRO-3), at the level rank 0's run captures at, so rank 0's
+    all-reduce never waits alone; None when the model needs none. Never raises."""
+    try:
+        from ..run import current_run
+
+        run = current_run()
+        detail = run.detail if run is not None and not run.finished else None
+        detail = detail or (options or {}).get("detail") or DEFAULTS.get("detail") or "standard"
+        from ..capture.internals_torch import participant
+
+        return participant(model, detail=detail)
+    except Exception:  # noqa: BLE001
+        log.debug("Kaimei: this rank's part in the capture couldn't start.", exc_info=True)
+        return None
+
+
 def end_run(run: Any, owned: bool, error: Optional[BaseException] = None) -> None:
     """Finish a run an adapter started (in the background, so training code never waits for the upload)."""
     if run is None or not owned:
@@ -312,4 +330,4 @@ def numeric(value: Any) -> bool:
     return kind in ("numpy", "torch", "jax", "jaxlib", "tensorflow") and hasattr(value, "shape")
 
 
-__all__ = ["ADAPTERS", "DEFAULTS", "Patches", "autolog", "end_run", "enabled", "ensure_run", "numeric"]
+__all__ = ["ADAPTERS", "DEFAULTS", "Patches", "autolog", "end_run", "enabled", "ensure_run", "numeric", "participate"]
