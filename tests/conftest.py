@@ -37,6 +37,8 @@ def _no_stored_credentials(monkeypatch, tmp_path_factory):
     test: every test gets empty ones of its own."""
     monkeypatch.setenv("KAIMEI_CONFIG_DIR", str(tmp_path_factory.mktemp("kaimei-config")))
     monkeypatch.setenv("KAIMEI_DIR", str(tmp_path_factory.mktemp("kaimei-runs")))
+    # A test that forgets its fake server must fail here, not reach api.kaimei.ai (port 9 is discard: refused).
+    monkeypatch.setenv("KAIMEI_BASE_URL", "http://127.0.0.1:9")
     yield
 
 
