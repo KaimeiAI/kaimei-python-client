@@ -54,6 +54,7 @@ class Predictions(Resource):
         items: Sequence[Mapping[str, Any]],
         on_conflict: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        echo: Optional[bool] = None,
     ):
         """Log up to 1,000 predictions in one request.
 
@@ -62,8 +63,13 @@ class Predictions(Resource):
 
         An item can carry ``subject`` (Kaimei API 1.14.0): who that decision was about, as in :meth:`create`, stored
         only as a keyed hash and never returned.
+
+        ``echo=False`` (Kaimei API 1.15.0) answers with each logged prediction's ``id``, ``model_id`` and
+        ``created_at`` only, not its input and output back: quicker for large batches. An older API ignores it.
         """
-        body = compact({"model": model, "items": [dict(i) for i in items], "on_conflict": on_conflict})
+        body = compact(
+            {"model": model, "items": [dict(i) for i in items], "on_conflict": on_conflict, "echo": echo}
+        )
         return self._post("/v1/predictions/batch", body, idempotency_key=idempotency_key or new_idempotency_key())
 
     def log_actual(self, prediction_id: str, actual: Any, *, model: Optional[str] = None) -> APIObject:
