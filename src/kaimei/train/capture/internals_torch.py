@@ -19,7 +19,10 @@ on CUDA); the run's journal thread reads the numbers, so the training thread nev
 Distributed training: with plain data parallelism the gradients are the same on every rank, so rank 0 alone
 captures. With sharded parameters (FSDP, FSDP2 or tensor-parallel DTensors, DeepSpeed ZeRO-3) every rank sums its
 shards and one ``all_reduce`` per capture (two more at ``full``: extremes, then histogram counts) makes whole-tensor
-numbers; rank 0 records them. A collective is only ever issued when every rank issues it:
+numbers; rank 0 records them. A shard that several ranks hold (HSDP's copies across groups, a tensor-parallel
+model's data-parallel copies and its replicated parameters, FSDP's NO_SHARD, ZeRO's MiCS) would be counted once per
+copy, so each rank weighs its part by 1 / copies (see ``_copies``). A collective is only ever issued when every rank
+issues it:
 
 - at the first capture the ranks agree, through the job's store, whether every rank watches the model (each says
   so, rank 0 waits up to ``JOIN_WAIT`` seconds for them and decides). If one doesn't (a script that watches on rank 0
@@ -122,6 +125,72 @@ def _distributed_mode(model: Any, params: Sequence[Any]) -> str:
         return "rank0" if dist.get_rank() == 0 else "idle"
     except Exception:  # noqa: BLE001
         return "local"
+
+
+def _copies(model: Any, params: Sequence[Any]) -> List[int]:
+    """How many ranks hold the same part of each parameter. 1 when every rank holds a part of its own (FSDP's full
+    sharding, FSDP2 on a one-dimensional mesh, ZeRO-3); more when parts repeat: HSDP shards within a group and copies
+    across groups, tensor parallelism with data parallelism copies each shard across the data-parallel ranks (and a
+    tensor-parallel layer's replicated parameters across all of them), FSDP's NO_SHARD copies whole tensors, ZeRO's
+    MiCS shards within a group. A sum over every rank counts each part that many times."""
+    world = _world()
+    if world < 2:
+        return [1] * len(params)
+    fsdp = _fsdp1_parts(model)
+    out = []
+    for p in params:
+        try:
+            parts = _parts(p, fsdp)
+        except Exception:  # noqa: BLE001 - counted once, as before
+            parts = None
+        out.append(world // parts if parts and parts <= world and world % parts == 0 else 1)
+    return out
+
+
+def _parts(param: Any, fsdp: Dict[Any, int]) -> Optional[int]:
+    """Into how many different parts the ranks split ``param`` (``None``: unknown)."""
+    if type(param).__name__ == "DTensor":
+        # FSDP2 and tensor parallelism: the mesh's dimensions where the tensor is sharded split it; a Replicate
+        # dimension copies it. (A Partial one holds pieces that add up, so it counts as split, as before.)
+        mesh, parts = param.device_mesh, 1
+        for dim, placement in enumerate(param.placements):
+            if placement.is_shard() or placement.is_partial():
+                parts *= int(mesh.size(dim))
+        return parts
+    if hasattr(param, "ds_tensor"):
+        # DeepSpeed ZeRO-3 partitions over its process group: every rank by default, a smaller group with MiCS.
+        return _group_size(getattr(param, "ds_process_group", None))
+    return fsdp.get(id(param), fsdp.get(None))
+
+
+def _fsdp1_parts(model: Any) -> Dict[Any, int]:
+    """FSDP (``FullyShardedDataParallel``): into how many parts each flat parameter is split (its sharding group's
+    size, the node's ranks under HYBRID_SHARD; 1 under NO_SHARD), keyed by the flat parameter and, with
+    ``use_orig_params``, by the parameters in it. The key ``None`` holds the first one found, for parameters that
+    can't be traced to their flat parameter."""
+    out: Dict[Any, int] = {}
+    if model is None or not hasattr(model, "modules"):
+        return out
+    for module in model.modules():
+        if type(module).__name__ != "FullyShardedDataParallel":
+            continue
+        handle = getattr(module, "_handle", None)
+        flat = getattr(handle, "flat_param", None)
+        if flat is None:
+            continue
+        group = getattr(handle, "process_group", None) or getattr(module, "process_group", None)
+        parts = _group_size(group) if getattr(handle, "uses_sharded_strategy", True) else 1
+        out.setdefault(None, parts)
+        out[id(flat)] = parts
+        for p in getattr(flat, "_params", None) or []:
+            out[id(p)] = parts
+    return out
+
+
+def _group_size(group: Any) -> int:
+    import torch.distributed as dist
+
+    return int(dist.get_world_size(group) if group is not None else dist.get_world_size())
 
 
 class _OptState:
@@ -258,7 +327,12 @@ class TorchEngine:
         self._example_losses = example_losses
         self._loss_patches: List[Tuple[Any, str, Any]] = []
         self._micro: Dict[int, Any] = {}
+        # The same sums with each part weighed by 1 / copies, for a capture together (see _shares).
+        self._micro_shared: Dict[int, Any] = {}
         self._micro_calls: Dict[int, int] = {}
+        # Sharded parameters held by several ranks: each one's weight in a sum over ranks (see _shares).
+        self._share: Optional[List[float]] = None
+        self._share_known = False
         self._noise = [0.0, 0.0, 0]
         self._noise_unit_said = False
         self._captures = 0
@@ -606,6 +680,10 @@ class TorchEngine:
         device = _device_of(self.params[plist[0]] if plist else None)
         pieces = _Pieces()
         dists = S.Distributions(self.sample_size, self._generator)
+        share = self._shares()
+        weight = (
+            torch.tensor([share[i] for i in plist], dtype=torch.float64, device=device).reshape(-1, 1) if share is not None else None
+        )
         with torch.no_grad():
             ok = self._fault is None and not self._closing and state.w_sums is not None
             local: List[Any] = []
@@ -628,6 +706,9 @@ class TorchEngine:
                     if noise:
                         local.append(self._micro_small(micro, device))
                     local = [t.to(device=device, dtype=torch.float64) for t in local]
+                    if weight is not None:
+                        # A part several ranks hold adds up to itself once (the noise term is weighed as it's summed).
+                        local = [t * weight for t in local[:rows]] + local[rows:]
                 except Exception as exc:  # noqa: BLE001 - said in the flags; the reduction still happens
                     self._fault, ok = exc, False
                     warn_once(f"torch-capture:{id(self)}", "Kaimei: per-layer capture stops on every rank after an error: %s", exc)
@@ -651,7 +732,7 @@ class TorchEngine:
                     self._fault, ok = exc, False
             faults = torch.zeros(1, dtype=torch.float64, device=device)
             if self.level >= 2:
-                faults = self._distributions_together(pieces, names, weights, grads, deltas, hist, ok, device)
+                faults = self._distributions_together(pieces, names, weights, grads, deltas, hist, ok, device, weight)
             verdict = torch.cat([agreed[:3], faults.reshape(1), torch.full((1,), float(world), dtype=torch.float64, device=device)])
             self._keep_verdict(verdict)
             # No collective from here on: what this rank adds of its own.
@@ -719,11 +800,21 @@ class TorchEngine:
             self._verdict = (verdict.clone(), None)
 
     def _distributions_together(
-        self, pieces: _Pieces, names: List[str], weights: List[Any], grads: List[Any], deltas: List[Any], hist: bool, ok: bool, device: Any
+        self,
+        pieces: _Pieces,
+        names: List[str],
+        weights: List[Any],
+        grads: List[Any],
+        deltas: List[Any],
+        hist: bool,
+        ok: bool,
+        device: Any,
+        share: Any = None,
     ) -> Any:
         """Sharded distributions: extremes agreed by one max-reduction, then fine histograms over the agreed edges
-        added up by one sum-reduction. Both are issued on every rank whatever happened on it (a failure sends
-        values that change nothing and raises the fault flag). Returns the faults, summed over ranks."""
+        added up by one sum-reduction (each tensor's counts weighed by ``share``, 1 / copies, when parts repeat).
+        Both are issued on every rank whatever happened on it (a failure sends values that change nothing and raises
+        the fault flag). Returns the faults, summed over ranks."""
         torch = _torch()
         width = 3 * len(names)
         failed = 0.0 if ok else 1.0
@@ -743,6 +834,8 @@ class TorchEngine:
             try:
                 lo, hi = S.edges_from(extreme)
                 counts = torch.stack([S.histogram(t, lo[i], hi[i], S.FINE_BINS) for i, t in enumerate(flat)]).to(device)
+                if share is not None:
+                    counts = counts.to(torch.float64) * share.reshape(-1).repeat(3).reshape(-1, 1)
             except Exception as exc:  # noqa: BLE001
                 failed = 1.0
                 self._fault = self._fault or exc
@@ -826,8 +919,22 @@ class TorchEngine:
                     "backward passes per step); without it, it is left out.",
                 )
             return torch.zeros(1, dtype=torch.float64, device=device)
-        values = [self._micro[i] for i in sorted(self._micro)]
+        sums = self._micro_shared if self._shares() is not None else self._micro
+        values = [sums[i] for i in sorted(sums)]
         return ((micro * micro) * torch.stack(values).mean()).reshape(1).to(device=device, dtype=torch.float64)
+
+    def _shares(self) -> Optional[List[float]]:
+        """Each watched tensor's weight in a sum over ranks, 1 / the ranks holding the same part of it (see
+        ``_copies``); ``None`` when every part is held once (the sums need no weights). Worked out once, at the
+        first capture or gradient that asks: the process groups exist by then."""
+        if not self._share_known:
+            self._share_known = True
+            try:
+                copies = _copies(self.model, self.params)
+            except Exception:  # noqa: BLE001 - counted once, as before
+                copies = [1] * len(self.params)
+            self._share = [1.0 / c for c in copies] if any(c > 1 for c in copies) else None
+        return self._share
 
     def _should_log_grad_norm(self) -> bool:
         run = self.run
@@ -978,6 +1085,7 @@ class TorchEngine:
         self._bn.clear()
         self._example = None
         self._micro.clear()
+        self._micro_shared.clear()
         self._micro_calls.clear()
         if self.level < 2:
             return
@@ -1226,6 +1334,10 @@ class TorchEngine:
                     self._micro_calls[index] = calls + 1
                     square = S.local(grad).detach().float().pow(2).sum().to(torch.float64)
                     self._micro[calls] = self._micro[calls] + square if calls in self._micro else square
+                    share = self._shares() if self.mode == "sharded" else None
+                    if share is not None:
+                        part = square * share[index]
+                        self._micro_shared[calls] = self._micro_shared[calls] + part if calls in self._micro_shared else part
             except Exception:  # noqa: BLE001
                 pass
             finally:

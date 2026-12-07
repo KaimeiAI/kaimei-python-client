@@ -1,6 +1,6 @@
-"""Distributed capture on 2 CPU processes (gloo): plain DDP captures on rank 0 only; FSDP2 (DTensor shards) sums
-each rank's shards with one all-reduce. Both must equal an unsharded single-process run on the whole batch within
-float tolerance. (The reduction math itself is also checked with simulated shards in test_train_internals.)"""
+"""Distributed capture on CPU processes (gloo): plain DDP captures on rank 0 only; FSDP2 (DTensor shards) sums
+each rank's shards with one all-reduce; HSDP (4 ranks: 2 shards, each held by 2 ranks) weighs each rank's part by
+1 / copies. All must equal an unsharded single-process run on the whole batch within float tolerance. (The reduction math itself is also checked with simulated shards in test_train_internals.)"""
 
 from __future__ import annotations
 
@@ -43,6 +43,10 @@ SCRIPT = textwrap.dedent(
         from torch.distributed.device_mesh import init_device_mesh
         from torch.distributed.fsdp import fully_shard
         fully_shard(model, mesh=init_device_mesh("cpu", (world,)))
+    elif mode == "hsdp":
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.fsdp import fully_shard
+        fully_shard(model, mesh=init_device_mesh("cpu", (2, world // 2), mesh_dim_names=("replicate", "shard")))
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
     run = kaimei.init(dir=os.path.join(out, f"rank{rank}"), sync="offline", detail="full", rank=rank,
                       world_size=world if mode != "single" else 1, console=False, hardware=False, environment=False,
@@ -90,8 +94,8 @@ def _launch(tmp_path: Path, mode: str, world: int) -> None:
     if errors:
         if any("unsupported gloo device" in e for e in errors):
             pytest.skip("gloo can't make a device on this machine (this PyTorch build's Windows gloo)")
-        if mode == "fsdp2" and any("fully_shard" in e or "DTensor" in e or "not supported" in e.lower() for e in errors):
-            pytest.skip(f"FSDP2 doesn't run on CPU here: {errors[0][-300:]}")
+        if mode in ("fsdp2", "hsdp") and any("fully_shard" in e or "DTensor" in e or "not supported" in e.lower() for e in errors):
+            pytest.skip(f"FSDP2 ({mode}) doesn't run on CPU here: {errors[0][-300:]}")
         raise AssertionError("\n".join(errors))
 
 
@@ -121,14 +125,16 @@ def reference(tmp_path_factory: Any) -> Dict[str, Any]:
     return _matrices(tmp / "single" / "rank0")
 
 
-@pytest.mark.parametrize("mode", ["ddp", "fsdp2"])
+@pytest.mark.parametrize("mode", ["ddp", "fsdp2", "hsdp"])
 def test_distributed_capture_equals_unsharded(tmp_path: Path, reference: Dict[str, Any], mode: str) -> None:
     torch = pytest.importorskip("torch")
     if not torch.distributed.is_available() or not torch.distributed.is_gloo_available():
         pytest.skip("no gloo")
-    _launch(tmp_path, mode, 2)
+    world = 4 if mode == "hsdp" else 2
+    _launch(tmp_path, mode, world)
     got = _matrices(tmp_path / mode / "rank0")
-    assert not _matrices(tmp_path / mode / "rank1").get("layers/grad_norm")  # rank 1 records nothing
+    for rank in range(1, world):
+        assert not _matrices(tmp_path / mode / f"rank{rank}").get("layers/grad_norm")  # only rank 0 records
     for key in MEASURES:
         assert sorted(got[key]) == sorted(reference[key]) == [0, 9], key
         for step in (0, 9):
@@ -180,15 +186,18 @@ class _Collective:
             return self.result.clone()
 
 
-def test_sharded_engine_with_a_simulated_all_reduce(tmp_path: Path, monkeypatch: Any) -> None:
-    """The engine's sharded path end to end, without gloo: two ranks (threads) each hold half of every parameter
-    (flat shards, as FSDP2 holds rows), take the same SGD steps on their halves, and meet in a simulated all-reduce.
-    Rank 0's records must equal those of one engine on the whole model."""
+@pytest.mark.parametrize("world, parts", [(2, 2), (4, 2), (4, 1)])
+def test_sharded_engine_with_a_simulated_all_reduce(tmp_path: Path, monkeypatch: Any, world: int, parts: int) -> None:
+    """The engine's sharded path end to end, without gloo: ranks (threads) each hold one of ``parts`` flat shards of
+    every parameter (as FSDP2 holds rows), take the same SGD steps on them, and meet in a simulated all-reduce. With
+    more ranks than parts each part is held by several ranks (HSDP: 2 shards × 2 copies; or a parameter copied on
+    every rank), and each rank's sums are weighed by 1 / copies. Rank 0's records must equal those of one engine on
+    the whole model."""
     torch = pytest.importorskip("torch")
     from kaimei.train.capture import internals_torch as T
 
-    world = 2
     collective = _Collective(world)
+    monkeypatch.setattr(T, "_copies", lambda model, params: [world // parts] * len(params))
 
     def all_reduce_sum(tensors: List[Any]) -> List[Any]:
         shapes = [t.shape for t in tensors]
@@ -220,7 +229,7 @@ def test_sharded_engine_with_a_simulated_all_reduce(tmp_path: Path, monkeypatch:
     sharded = kaimei.init(dir=tmp_path / "sharded", sync="offline", detail="full", console=False, hardware=False, environment=False, quiet=True, make_current=False)
     shards, optimizers = [], []
     for rank in range(world):
-        mine = [torch.nn.Parameter(p.detach().reshape(-1).chunk(world)[rank].clone()) for p in model.parameters()]
+        mine = [torch.nn.Parameter(p.detach().reshape(-1).chunk(parts)[rank % parts].clone()) for p in model.parameters()]
         optimizer = torch.optim.SGD(mine, lr=0.1, momentum=0.9)
         engine = T.TorchEngine(sharded, None, optimizer, named=list(zip(names, mine)), detail="full")
         engine.mode, engine.emits, engine._collective = "sharded", rank == 0, True  # the ranks agreed (see _agree)
@@ -238,7 +247,7 @@ def test_sharded_engine_with_a_simulated_all_reduce(tmp_path: Path, monkeypatch:
         torch.nn.functional.cross_entropy(model(x), y).backward()
         for rank in range(world):
             for shard, p in zip(shards[rank], model.parameters()):
-                shard.grad = p.grad.detach().reshape(-1).chunk(world)[rank].clone()
+                shard.grad = p.grad.detach().reshape(-1).chunk(parts)[rank % parts].clone()
         threads = [threading.Thread(target=step, args=(rank,)) for rank in range(world)]
         for thread in threads:
             thread.start()
@@ -262,3 +271,82 @@ def test_sharded_engine_with_a_simulated_all_reduce(tmp_path: Path, monkeypatch:
                 continue
             mine = parts["_dists"][step_number][key]
             assert mine[0] == pytest.approx(quantiles[0], rel=1e-12) and mine[-1] == pytest.approx(quantiles[-1], rel=1e-12)
+
+
+class _Placement:
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+
+    def is_shard(self) -> bool:
+        return self.kind == "shard"
+
+    def is_partial(self) -> bool:
+        return self.kind == "partial"
+
+
+class _Mesh:
+    def __init__(self, *sizes: int) -> None:
+        self.sizes = sizes
+
+    def size(self, dim: int) -> int:
+        return self.sizes[dim]
+
+
+def _dtensor(mesh: _Mesh, *kinds: str) -> Any:
+    kind = type("DTensor", (), {})  # named as torch's, which is what the engine checks
+    tensor = kind()
+    tensor.device_mesh, tensor.placements = mesh, [_Placement(k) for k in kinds]
+    return tensor
+
+
+def test_copies_of_each_kind_of_shard(monkeypatch: Any) -> None:
+    """How many ranks hold the same part of a parameter, on 4 ranks: FSDP2 and tensor-parallel DTensors read their
+    mesh; FSDP's flat parameters their sharding group (a node's ranks under HYBRID_SHARD, none under NO_SHARD);
+    DeepSpeed's their partition group (smaller under MiCS)."""
+    pytest.importorskip("torch")
+    from kaimei.train.capture import internals_torch as T
+
+    monkeypatch.setattr(T, "_world", lambda: 4)
+    monkeypatch.setattr(T, "_group_size", lambda group: 4 if group is None else group)
+    one_d, two_d = _Mesh(4), _Mesh(2, 2)
+    assert T._copies(None, [_dtensor(one_d, "shard")]) == [1]  # FSDP2: every rank its own row block
+    assert T._copies(None, [_dtensor(two_d, "replicate", "shard")]) == [2]  # HSDP, or tensor + data parallel
+    assert T._copies(None, [_dtensor(two_d, "replicate", "replicate")]) == [4]  # a TP layer's replicated norm
+    assert T._copies(None, [_dtensor(two_d, "shard", "shard")]) == [1]
+    assert T._copies(None, [_dtensor(two_d, "replicate", "partial")]) == [2]
+
+    class Zero3:
+        ds_tensor = None
+
+        def __init__(self, group: Any) -> None:
+            self.ds_process_group = group
+
+    assert T._copies(None, [Zero3(None), Zero3(2)]) == [1, 2]  # ZeRO-3 over every rank; MiCS over 2
+
+    class FlatParameter:
+        def __init__(self, params: List[Any]) -> None:
+            self._params = params
+
+    class Handle:
+        def __init__(self, flat: Any, group: int, sharded: bool) -> None:
+            self.flat_param, self.process_group, self.uses_sharded_strategy = flat, group, sharded
+
+    def fsdp(handle: Handle) -> Any:
+        module = type("FullyShardedDataParallel", (), {})()
+        module._handle = handle
+        return module
+
+    hybrid_orig, unmapped = object(), object()
+    hybrid = FlatParameter([hybrid_orig])
+    replicated = FlatParameter([])
+
+    class Model:
+        def modules(self) -> List[Any]:
+            return [fsdp(Handle(hybrid, 2, True)), fsdp(Handle(replicated, 4, False))]
+
+    # HYBRID_SHARD: 2 ranks per node share it out, 2 nodes copy it; NO_SHARD: every rank holds all of it; a
+    # parameter that can't be traced takes the model's first sharding.
+    assert T._copies(Model(), [hybrid, hybrid_orig, replicated, unmapped]) == [2, 2, 4, 2]
+    assert T._copies(None, [object()]) == [1]  # nothing known: counted once, as before
+    monkeypatch.setattr(T, "_world", lambda: 1)
+    assert T._copies(Model(), [hybrid]) == [1]

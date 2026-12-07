@@ -2702,9 +2702,11 @@ def _mislabeled_examples(ctx: _Context) -> Optional[List[Finding]]:
             suspects.append(ids[example] if ids and example < len(ids) else example)
     if not suspects:
         return []
+    one = len(suspects) == 1
+    verb, their, them = ("was", "its", "it") if one else ("were", "their", "them")
     summary = (
-        f"{len(suspects)} example{'s' if len(suspects) != 1 else ''} were never predicted as their label, and the "
-        f"model is confident in another class for them: {', '.join(str(s) for s in suspects[:10])}"
+        f"{len(suspects)} example{'' if one else 's'} {verb} never predicted as {their} label, and the model is "
+        f"confident in another class for {them}: {', '.join(str(s) for s in suspects[:10])}"
         + (" and more." if len(suspects) > 10 else ".")
     )
     evidence = {"series": [], "values": {"examples": len(suspects)}, "ids": suspects[:50]}
