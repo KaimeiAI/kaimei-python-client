@@ -36,7 +36,7 @@ import threading
 import time
 import uuid
 import weakref
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
 
 from ._http import new_idempotency_key
@@ -56,6 +56,8 @@ MAX_PAUSE = 30.0
 #: Items left out of a batch, one at a time, for being refused (a value that doesn't fit the model) before the
 #: whole batch is counted as failed instead: past this the problem is the model or the key, not one row.
 MAX_ITEMS_LEFT_OUT = 10
+#: Marks a queued prediction this logger timed itself (taken off before it is sent).
+_STAMPED = "_kaimei_stamped"
 
 
 class BackgroundLogger:
@@ -146,6 +148,8 @@ class BackgroundLogger:
                 if moment.tzinfo is None:
                     moment = moment.replace(tzinfo=timezone.utc)
                 item["timestamp"] = moment.isoformat()
+                if timestamp is None:
+                    item[_STAMPED] = True  # timed by this logger, not by the caller; never sent
             if latency_ms is not None:
                 item["latency_ms"] = latency_ms
             if actual is not None:
@@ -252,6 +256,8 @@ class BackgroundLogger:
     def _send(self, batch: List[Dict[str, Any]]) -> None:
         key = new_idempotency_key()
         left_out = 0
+        # The predictions this logger timed itself, rather than their caller.
+        own = {str(item.get("prediction_id")) for item in batch if item.pop(_STAMPED, False)}
         for attempt in range(MAX_ATTEMPTS):
             try:
                 # Ids only in the answer (API 1.15.0): the logger reads only how many were logged or skipped.
@@ -272,21 +278,26 @@ class BackgroundLogger:
                     if not self._pause(_backoff(attempt)):
                         break
                     continue
-                if _clock_ahead(exc):
+                index = _refused_item(exc)
+                if _clock_ahead(exc) and index is not None and str(batch[index].get("prediction_id")) in own:
                     # Kaimei (1.15.0) refuses a time more than five minutes ahead of its clock, and this machine's
-                    # clock is that far ahead: send the batch again with the times this logger gave left out.
+                    # clock is that far ahead: send the batch again with every time this logger gave left out. A
+                    # time the caller gave that is refused leaves out only that prediction, below.
                     if not self._clock_ahead:
                         self._clock_ahead = True
                         log.warning(
                             "Kaimei logger: this machine's clock is more than five minutes ahead of Kaimei's. "
                             "Predictions without a timestamp of their own are timed by Kaimei as they arrive."
                         )
-                    untimed = _without_recent_times(batch)
-                    if untimed != batch:
-                        batch = untimed
-                        key = new_idempotency_key()
-                        continue
-                index = _refused_item(exc)
+                    batch = [
+                        {k: v for k, v in item.items() if k != "timestamp"}
+                        if str(item.get("prediction_id")) in own
+                        else item
+                        for item in batch
+                    ]
+                    own = set()
+                    key = new_idempotency_key()
+                    continue
                 if index is not None and left_out < MAX_ITEMS_LEFT_OUT and len(batch) > 1:
                     # One value that doesn't fit the model refuses the whole batch: leave it out, send the rest.
                     log.warning(
@@ -380,25 +391,6 @@ def _clock_ahead(exc: KaimeiError) -> bool:
     """Whether Kaimei refused an item's ``timestamp`` as ahead of its clock."""
     param = str(getattr(exc, "param", "") or "")
     return exc.status_code == 422 and param.endswith(".timestamp") and "ahead" in str(exc)
-
-
-def _without_recent_times(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The batch with every timestamp from the last ten minutes on (by this clock) left out: the ones this logger
-    gave, and any ahead of it. Older ones, given on purpose, are kept."""
-    since = datetime.now(timezone.utc) - timedelta(minutes=10)
-    out = []
-    for item in batch:
-        stamp = item.get("timestamp")
-        try:
-            moment = datetime.fromisoformat(str(stamp)) if stamp else None
-        except ValueError:
-            moment = None
-        if moment is not None and moment.tzinfo is None:
-            moment = moment.replace(tzinfo=timezone.utc)
-        if stamp is not None and (moment is None or moment >= since):
-            item = {key: value for key, value in item.items() if key != "timestamp"}
-        out.append(item)
-    return out
 
 
 def _refused_item(exc: KaimeiError) -> Optional[int]:

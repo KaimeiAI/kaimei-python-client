@@ -14,7 +14,8 @@ For Kaimei API 1.15.0. Against an older API every call works as it did.
 - The background logger asks for ids only (`echo=False`): it reads only how many were logged or skipped.
 - API 1.15.0 refuses a prediction time more than five minutes ahead of its clock. When this machine's clock is that
   far ahead, the logger sends a refused batch again without the times it gave, warns once, and from then on leaves
-  the time of predictions logged without one to Kaimei. Times given on purpose, older than ten minutes, are kept.
+  the time of predictions logged without one to Kaimei. A time given with `timestamp=` is sent as given; if Kaimei
+  refuses it, only that prediction is left out. A time without a time zone is read as UTC, so pass an aware one.
 
 ## 0.23.0 — 2026-12-07
 

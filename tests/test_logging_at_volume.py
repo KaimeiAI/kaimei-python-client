@@ -369,3 +369,44 @@ def test_the_logger_leaves_its_own_times_out_when_this_clock_runs_ahead(no_pause
     assert seen[0][0] is not None and seen[1] == [None, old.isoformat()] and seen[2] == [None]
     log.close()
     client.close()
+
+
+def test_a_time_the_caller_gave_ahead_of_kaimei_leaves_out_only_that_prediction(no_pauses) -> None:
+    """A naive local time from a zone ahead of UTC reads as hours ahead: that prediction is refused, not taken for
+    this machine's clock running fast."""
+    seen = []
+    # Naive, as datetime.now() gives it in a zone three hours ahead of UTC.
+    later = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=3)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append([item.get("timestamp") for item in body["items"]])
+        for i, item in enumerate(body["items"]):
+            if item.get("timestamp") and datetime.fromisoformat(item["timestamp"]) > datetime.now(
+                timezone.utc
+            ) + timedelta(minutes=5):
+                return httpx.Response(
+                    422,
+                    json={
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": "validation_error",
+                            "message": "timestamp is more than five minutes ahead of the server's clock",
+                            "param": f"items.{i}.timestamp",
+                        }
+                    },
+                )
+        return _batch_answer(request)
+
+    client = _answering(handler, max_retries=0)
+    log = client.logger("credit", batch_size=2, flush_interval=0.05)
+    log.log({"x": 1})
+    log.log({"x": 2}, timestamp=later)
+    assert log.flush(timeout=10)
+    log.log({"x": 3})
+    assert log.flush(timeout=10)
+    assert log.stats["sent"] == 2 and log.stats["failed"] == 1
+    # The logger still times what it is given without a time.
+    assert all(stamp is not None for stamp in seen[-1])
+    log.close()
+    client.close()
