@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.24.1 — 2026-12-07
+
+For Kaimei API 1.15.1 (any API works as with 0.24.0). Distributed training's per-layer numbers, and a copy of the
+API's health detectors.
+
+### Fixed
+
+- **Per-layer numbers were too large when several ranks held the same shard.** A sharded capture added every rank's
+  shard sums together, so a shard held by several ranks was counted once per copy. This happens with HSDP (FSDP's
+  HYBRID_SHARD, or FSDP2 on a 2-D mesh), tensor parallelism with data parallelism (and a tensor-parallel layer's
+  replicated parameters), FSDP's NO_SHARD and DeepSpeed's MiCS. Gradient, weight, update and optimizer-state norms
+  (and `opt/grad_norm`) came out √copies too large, and non-finite counts copies times too large. Ratios, shares and
+  quantiles, such as `update_ratio`, `grad_zero_frac` and `eff_lr`, were right. Each rank now weighs its part by
+  1 / copies, read from the parameter's mesh,
+  its FSDP sharding group or its DeepSpeed partition group, so the sums are whole-tensor numbers again. FSDP's
+  full sharding, FSDP2 on a 1-D mesh and ZeRO-3 were right before and are unchanged.
+- **The mislabeled-examples finding about one example** read "1 example were never predicted as their label"; it
+  now agrees in number. (The health detectors are a copy of the API's; the API changes with it.)
+- **The health detectors' copy follows the API's**: once a run overfits, the mislabeled-examples check judges its
+  examples up to where the validation loss was best, so wrong labels the model later learned by heart are still
+  found (`kaimei.train.health._detectors.memorising_from`). That check runs in the API; the client's own checks are
+  unchanged.
+
 ## 0.24.0 — 2026-12-07
 
 For Kaimei API 1.15.0. Against an older API every call works as it did.

@@ -1306,13 +1306,16 @@ def _rising_since_low(
     return fire, hold, lows, smooth
 
 
-def _overfitting(ctx: _Context) -> Optional[List[Finding]]:
+def _overfit_episodes(ctx: _Context) -> Optional[Tuple[_Curve, List[int], List[float], List[int], List[Any]]]:
+    """The validation loss's overfitting episodes (it rises steadily from its low while training loss falls), with
+    its steps, values and where its low was at each evaluation; ``None`` without a validation loss, and no episodes
+    with fewer than 4 evaluations."""
     val = ctx.curve(ctx.val_key)
     if val is None:
         return None
     steps, values = _evals(val)
     if len(values) < 4:
-        return []
+        return val, steps, values, [], []
     train = ctx.curve(ctx.train_key)
     width = max(1.0, ctx.span / 100.0)
     need = int(ctx.t("overfitting", "evals"))
@@ -1325,9 +1328,41 @@ def _overfitting(ctx: _Context) -> Optional[List[Finding]]:
             now = train.level(steps[index], width)
             falling = then is not None and now is not None and now < then - 0.005 * max(abs(then), 1e-12)
         fire.append(rising[index] and falling)
-    episodes = _episodes(fire, hold, need, 2)
+    return val, steps, values, lows, _episodes(fire, hold, need, 2)
+
+
+def _memorising_from(ctx: _Context) -> Optional[int]:
+    """The step from which the model memorises its training data: where the validation loss was lowest before its
+    first overfitting episode (as ``overfitting`` judges one). Examples it learns only after that step were learned
+    by heart, which is how a wrong label gets learned. ``None`` while it hasn't overfitted."""
+    found = _overfit_episodes(ctx)
+    if found is None or not found[4]:
+        return None
+    _val, steps, values, lows, episodes = found
+    fired = episodes[0][1]
+    return steps[min(range(lows[fired] + 1), key=lambda index: values[index])]
+
+
+def memorising_from(
+    data: RunData, sensitivity: str = "medium", overrides: Optional[Mapping[str, str]] = None
+) -> Optional[int]:
+    """The step from which the run memorises its training data (where its validation loss was best before it
+    overfitted), or ``None``: the examples judged likely mislabeled are judged on the evaluations up to it."""
+    try:
+        return _memorising_from(_Context(data, sensitivity, overrides or {}))
+    except Exception:  # noqa: BLE001 - judged on every evaluation, as without a validation loss
+        return None
+
+
+def _overfitting(ctx: _Context) -> Optional[List[Finding]]:
+    found = _overfit_episodes(ctx)
+    if found is None:
+        return None
+    val, steps, values, lows, episodes = found
     if not episodes:
         return []
+    train = ctx.curve(ctx.train_key)
+    width = max(1.0, ctx.span / 100.0)
     episode = episodes[-1]
     lo, hi, active = _ends(steps, episode)
     at = len(values) - 1 if active else max(episode[1], (episode[2] or 1) - 1)
@@ -2677,18 +2712,26 @@ def _mislabeled_examples(ctx: _Context) -> Optional[List[Finding]]:
     probes = [probe for probe in ctx.data.probes if _classified(probe) and probe.labels]
     if not probes:
         return None
-    if len(probes) < 3:
+    # Once the model overfits it learns its training set by heart, wrong labels included: an example is judged on
+    # the evaluations up to where the validation loss was best (all of them while it hasn't overfitted).
+    until = _memorising_from(ctx)
+    judged = [probe for probe in probes if until is None or probe.step <= until]
+    if len(judged) < 3:
+        judged, until = probes, None
+    if len(judged) < 3:
         return []
+    after = [probe for probe in probes if until is not None and probe.step > until]
     confidence = ctx.t("mislabeled_examples", "confidence")
     count = min(len(probe.predictions) for probe in probes)
-    late = probes[len(probes) // 2 :]
+    late = judged[len(judged) // 2 :]
     suspects: List[Any] = []
+    memorised = 0
     for example in range(count):
         width = len(probes[-1].predictions[example])
         label = _label_index(probes[-1].labels[example], width)
         if label is None:
             continue
-        never = all(_argmax(probe.predictions[example]) != label for probe in probes)
+        never = all(_argmax(probe.predictions[example]) != label for probe in judged)
         if not never:
             continue
         sure = _mean(
@@ -2700,14 +2743,35 @@ def _mislabeled_examples(ctx: _Context) -> Optional[List[Finding]]:
         if sure >= confidence:
             ids = probes[-1].ids
             suspects.append(ids[example] if ids and example < len(ids) else example)
+            memorised += any(_argmax(probe.predictions[example]) == label for probe in after)
     if not suspects:
         return []
-    summary = (
-        f"{len(suspects)} example{'s' if len(suspects) != 1 else ''} were never predicted as their label, and the "
-        f"model is confident in another class for them: {', '.join(str(s) for s in suspects[:10])}"
-        + (" and more." if len(suspects) > 10 else ".")
-    )
-    evidence = {"series": [], "values": {"examples": len(suspects)}, "ids": suspects[:50]}
+    one = len(suspects) == 1
+    verb, their, them = ("was", "its", "it") if one else ("were", "their", "them")
+    shown = ", ".join(str(s) for s in suspects[:10]) + (" and more" if len(suspects) > 10 else "")
+    if until is None:
+        summary = (
+            f"{len(suspects)} example{'' if one else 's'} {verb} never predicted as {their} label, and the model is "
+            f"confident in another class for {them}: {shown}."
+        )
+    else:
+        summary = (
+            f"{len(suspects)} example{'' if one else 's'} {verb} never predicted as {their} label until "
+            f"{ctx.val_key} stopped improving (step {_steps(until)}), and the model was confident in another class "
+            f"for {them}: {shown}."
+        )
+        if memorised:
+            if one:
+                lead = "It was"
+            elif memorised == len(suspects):
+                lead = "All of them were"
+            else:
+                lead = f"{memorised} of them {'was' if memorised == 1 else 'were'}"
+            summary += f" {lead} learned only after that, as the model memorised its training set."
+    values: Dict[str, Any] = {"examples": len(suspects)}
+    if until is not None:
+        values.update({"judged_until": until, "learned_after": memorised})
+    evidence = {"series": [ctx.val_key] if until is not None else [], "values": values, "ids": suspects[:50]}
     return [
         _finding(
             ctx,
