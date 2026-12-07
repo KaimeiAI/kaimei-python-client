@@ -34,7 +34,7 @@ from .resources.subjects import Subjects
 if TYPE_CHECKING:
     from .logger import BackgroundLogger
 
-__version__ = "0.23.0"
+__version__ = "0.24.0"
 
 
 class Kaimei:

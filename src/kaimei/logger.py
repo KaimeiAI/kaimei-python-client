@@ -36,7 +36,7 @@ import threading
 import time
 import uuid
 import weakref
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
 
 from ._http import new_idempotency_key
@@ -98,6 +98,9 @@ class BackgroundLogger:
         }
         self._wake = threading.Event()
         self._closing = threading.Event()
+        #: Set once Kaimei refused a time this machine's clock gave as ahead of its own: from then on predictions
+        #: without a timestamp of their own are timed by Kaimei as they arrive.
+        self._clock_ahead = False
         self._stop_by: Optional[float] = None
         self._thread = threading.Thread(
             target=self._run, name=f"kaimei-logger:{model}", daemon=True
@@ -132,16 +135,17 @@ class BackgroundLogger:
                 self._count("sampled_out")
                 return None
             own = str(prediction_id) if prediction_id else f"pred_{uuid.uuid4().hex[:24]}"
-            moment = timestamp or datetime.now(timezone.utc)
-            if moment.tzinfo is None:
-                moment = moment.replace(tzinfo=timezone.utc)
             item: Dict[str, Any] = {
                 "prediction_id": own,
                 "input": dict(input),
                 "output": output,
-                "timestamp": moment.isoformat(),
                 "metadata": {"sdk": "python", **(dict(metadata) if metadata else {})},
             }
+            if timestamp is not None or not self._clock_ahead:
+                moment = timestamp or datetime.now(timezone.utc)
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=timezone.utc)
+                item["timestamp"] = moment.isoformat()
             if latency_ms is not None:
                 item["latency_ms"] = latency_ms
             if actual is not None:
@@ -250,8 +254,9 @@ class BackgroundLogger:
         left_out = 0
         for attempt in range(MAX_ATTEMPTS):
             try:
+                # Ids only in the answer (API 1.15.0): the logger reads only how many were logged or skipped.
                 done = self._client.predictions.create_batch(
-                    model=self.model, items=batch, on_conflict="skip", idempotency_key=key
+                    model=self.model, items=batch, on_conflict="skip", idempotency_key=key, echo=False
                 )
             except RateLimitError as exc:
                 if not self._pause(exc.retry_after or _backoff(attempt)):
@@ -267,6 +272,20 @@ class BackgroundLogger:
                     if not self._pause(_backoff(attempt)):
                         break
                     continue
+                if _clock_ahead(exc):
+                    # Kaimei (1.15.0) refuses a time more than five minutes ahead of its clock, and this machine's
+                    # clock is that far ahead: send the batch again with the times this logger gave left out.
+                    if not self._clock_ahead:
+                        self._clock_ahead = True
+                        log.warning(
+                            "Kaimei logger: this machine's clock is more than five minutes ahead of Kaimei's. "
+                            "Predictions without a timestamp of their own are timed by Kaimei as they arrive."
+                        )
+                    untimed = _without_recent_times(batch)
+                    if untimed != batch:
+                        batch = untimed
+                        key = new_idempotency_key()
+                        continue
                 index = _refused_item(exc)
                 if index is not None and left_out < MAX_ITEMS_LEFT_OUT and len(batch) > 1:
                     # One value that doesn't fit the model refuses the whole batch: leave it out, send the rest.
@@ -355,6 +374,31 @@ def _get(answer: Any, name: str) -> Any:
     if isinstance(answer, Mapping):
         return answer.get(name)
     return getattr(answer, name, None)
+
+
+def _clock_ahead(exc: KaimeiError) -> bool:
+    """Whether Kaimei refused an item's ``timestamp`` as ahead of its clock."""
+    param = str(getattr(exc, "param", "") or "")
+    return exc.status_code == 422 and param.endswith(".timestamp") and "ahead" in str(exc)
+
+
+def _without_recent_times(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The batch with every timestamp from the last ten minutes on (by this clock) left out: the ones this logger
+    gave, and any ahead of it. Older ones, given on purpose, are kept."""
+    since = datetime.now(timezone.utc) - timedelta(minutes=10)
+    out = []
+    for item in batch:
+        stamp = item.get("timestamp")
+        try:
+            moment = datetime.fromisoformat(str(stamp)) if stamp else None
+        except ValueError:
+            moment = None
+        if moment is not None and moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        if stamp is not None and (moment is None or moment >= since):
+            item = {key: value for key, value in item.items() if key != "timestamp"}
+        out.append(item)
+    return out
 
 
 def _refused_item(exc: KaimeiError) -> Optional[int]:

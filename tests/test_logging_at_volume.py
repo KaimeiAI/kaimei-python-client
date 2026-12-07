@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -224,6 +224,8 @@ def test_the_logger_sends_in_batches_with_its_own_ids() -> None:
     stats = log.stats
     assert stats["sent"] == 10 and stats["pending"] == 0 and stats["failed"] == 0
     assert all(len(batch["items"]) <= 4 and batch["on_conflict"] == "skip" for batch in batches)
+    # Ids only in the answer (API 1.15.0).
+    assert all(batch["echo"] is False for batch in batches)
     items = [item for batch in batches for item in batch["items"]]
     assert [item["prediction_id"] for item in items] == ids
     assert all(
@@ -321,5 +323,49 @@ def test_the_logger_gives_up_on_a_batch_and_carries_on(no_pauses) -> None:
     state["down"] = False
     log.log({"x": 3})
     assert log.flush(timeout=10) and log.stats["sent"] == 1
+    log.close()
+    client.close()
+
+
+def test_the_logger_leaves_its_own_times_out_when_this_clock_runs_ahead(no_pauses) -> None:
+    """API 1.15.0 refuses a time more than five minutes ahead of its clock. A logger on a machine whose clock is that
+    far ahead would have had every batch refused: it sends them again without the times it gave."""
+    seen = []
+    old = datetime.now(timezone.utc) - timedelta(days=2)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append([item.get("timestamp") for item in body["items"]])
+        ahead = [
+            i
+            for i, item in enumerate(body["items"])
+            if item.get("timestamp") and datetime.fromisoformat(item["timestamp"]) > old + timedelta(days=1)
+        ]
+        if ahead:
+            message = "items[0]: Value error, timestamp is more than five minutes ahead of the server's clock"
+            return httpx.Response(
+                422,
+                json={
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "validation_error",
+                        "message": message,
+                        "param": f"items.{ahead[0]}.timestamp",
+                    }
+                },
+            )
+        return _batch_answer(request)
+
+    client = _answering(handler, max_retries=0)
+    log = client.logger("credit", batch_size=2, flush_interval=0.05)
+    log.log({"x": 1})
+    log.log({"x": 2}, timestamp=old)
+    assert log.flush(timeout=10)
+    log.log({"x": 3})
+    assert log.flush(timeout=10)
+    assert log.stats["sent"] == 3 and log.stats["failed"] == 0
+    # Refused once with its own time, then sent without it; the time given on purpose is kept, and later
+    # predictions go without one from the start.
+    assert seen[0][0] is not None and seen[1] == [None, old.isoformat()] and seen[2] == [None]
     log.close()
     client.close()
