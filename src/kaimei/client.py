@@ -29,11 +29,12 @@ from .resources.projects import Projects
 from .resources.reason_tables import ReasonTables
 from .resources.retention import Retention
 from .resources.runs import Runs
+from .resources.subjects import Subjects
 
 if TYPE_CHECKING:
     from .logger import BackgroundLogger
 
-__version__ = "0.22.0"
+__version__ = "0.23.0"
 
 
 class Kaimei:
@@ -91,6 +92,7 @@ class Kaimei:
         self.reason_tables = ReasonTables(self)
         self.retention = Retention(self)
         self.audit_log = AuditLog(self)
+        self.subjects = Subjects(self)
         self.models = Models(self)
         self.projects = Projects(self)
         self.predictions = Predictions(self)

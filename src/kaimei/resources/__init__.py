@@ -13,6 +13,7 @@ from .projects import Projects
 from .reason_tables import ReasonTables
 from .retention import Retention
 from .runs import Runs
+from .subjects import Subjects
 
 __all__ = [
     "Analyses",
@@ -31,4 +32,5 @@ __all__ = [
     "ReasonTables",
     "Retention",
     "Runs",
+    "Subjects",
 ]

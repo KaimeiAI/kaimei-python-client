@@ -104,11 +104,14 @@ def explanation_summary(explanation: Any, *, model: Any = None, top: int = 3) ->
     up = sorted(((n, a) for n, a in attributions.items() if a > floor), key=lambda item: -item[1])[:top]
     down = sorted(((n, a) for n, a in attributions.items() if a < -floor), key=lambda item: item[1])[:top]
     subject = _quantity(explanation, target) if classification else "it"
+    # Inputs marked sensitive that this caller may not see come as null (Kaimei API 1.14.0): not missing, hidden.
+    masked = {str(name) for name in (_get(explanation, "masked_inputs") or [])}
+
+    def feature(name: str) -> str:
+        return f"{name} = hidden" if name in masked else _feature_text(name, inputs.get(name), model)
 
     def listing(items: Sequence[Tuple[str, float]]) -> str:
-        return ", ".join(
-            f"{_feature_text(name, inputs.get(name), model)} ({_delta(a, classification)})" for name, a in items
-        )
+        return ", ".join(f"{feature(name)} ({_delta(a, classification)})" for name, a in items)
 
     parts = []
     if up:

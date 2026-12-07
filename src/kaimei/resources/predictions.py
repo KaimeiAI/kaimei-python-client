@@ -24,10 +24,16 @@ class Predictions(Resource):
         metadata: Optional[Mapping[str, Any]] = None,
         actual: Any = None,
         idempotency_key: Optional[str] = None,
+        subject: Optional[str] = None,
         **extra: Any,
     ):
         """Log one prediction. Sent with an Idempotency-Key (``idempotency_key``, or one made for the call), so a
-        retry after a timeout logs it once."""
+        retry after a timeout logs it once.
+
+        ``subject`` is who the decision was about: a customer, applicant or account id of yours, up to 200
+        characters (Kaimei API 1.14.0). Only a keyed hash of it is stored, and it is never returned;
+        ``client.subjects.lookup`` and ``client.subjects.erase`` find and delete what was logged about them.
+        """
         body = {
             "model": model,
             "input": dict(input),
@@ -36,6 +42,7 @@ class Predictions(Resource):
             "latency_ms": latency_ms,
             "metadata": {"sdk": "python", **(dict(metadata) if metadata else {})},
             "actual": actual,
+            "subject": subject,
         }
         body.update(extra)
         return self._post("/v1/predictions", compact(body), idempotency_key=idempotency_key or new_idempotency_key())
@@ -52,6 +59,9 @@ class Predictions(Resource):
 
         ``on_conflict="skip"`` leaves out the items whose ``prediction_id`` is already logged, listed in ``skipped``,
         instead of refusing the batch: a batch sent again logs only what the first one did not.
+
+        An item can carry ``subject`` (Kaimei API 1.14.0): who that decision was about, as in :meth:`create`, stored
+        only as a keyed hash and never returned.
         """
         body = compact({"model": model, "items": [dict(i) for i in items], "on_conflict": on_conflict})
         return self._post("/v1/predictions/batch", body, idempotency_key=idempotency_key or new_idempotency_key())

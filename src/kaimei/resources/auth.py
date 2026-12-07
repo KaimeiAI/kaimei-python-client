@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any, Dict, Optional, Union, overload
 
 from .._objects import APIObject
 from ._base import Resource, compact
@@ -138,6 +139,52 @@ class Auth(Resource):
 
     def update_me(self, **fields: Any) -> APIObject:
         return self._patch("/v1/auth/me", compact(fields))
+
+    @overload
+    def export(self, path: None = None) -> Dict[str, Any]: ...
+
+    @overload
+    def export(self, path: Union[str, Path]) -> Path: ...
+
+    def export(self, path: Union[str, Path, None] = None) -> Union[Dict[str, Any], Path]:
+        """Your data as one JSON document (Kaimei API 1.14.0): your account, the workspaces you are in, your sessions,
+        and everything in your personal workspace (projects, models without their reference rows, predictions,
+        explanations, what was recorded as decided, its audit log). A signed-in session, three times an hour.
+
+        Returns the document as a dict, or with ``path``, writes it there as the API sent it, unparsed, and returns
+        where. A directory gets ``kaimei-account.json`` inside it."""
+        if path is None:
+            return dict(self._client._request("GET", "/v1/auth/me/export"))
+        target = Path(path)
+        if target.is_dir():
+            target = target / "kaimei-account.json"
+        target.write_bytes(bytes(self._client._request("GET", "/v1/auth/me/export", raw=True)))
+        return target
+
+    def delete_account(
+        self, *, password: Optional[str] = None, code: Optional[str] = None, recovery_code: Optional[str] = None
+    ) -> APIObject:
+        """Delete your account (Kaimei API 1.14.0). Confirm with your password, and a code from the authenticator app
+        (or a recovery code) when two-factor sign-in is on. An account that signs in only through Google or GitHub
+        has no password: it must have signed in within the last few minutes instead.
+
+        Refused (``409 owns_teams``) while you own a team that has other members and no other owner. Otherwise you
+        leave every team, your sessions end (this client's too), keys you made stop working, and teams you own alone
+        are deleted with you. :meth:`restore_account` brings the account and your personal workspace back for 30
+        days; then they are deleted."""
+        body = compact({"password": password, "code": code, "recovery_code": recovery_code})
+        return self._delete("/v1/auth/me", body)
+
+    def restore_account(
+        self, *, email: str, password: str, code: Optional[str] = None, recovery_code: Optional[str] = None
+    ) -> APIObject:
+        """Bring back an account deleted in the last 30 days, with its personal workspace as it was (Kaimei API
+        1.14.0). Teams it left and keys that stopped stay so. Then sign in with :meth:`login` as usual. An account
+        that signs in only through Google or GitHub is restored by Kaimei's support."""
+        return self._post(
+            "/v1/auth/restore-account",
+            compact({"email": email, "password": password, "code": code, "recovery_code": recovery_code}),
+        )
 
     def logout(self) -> Any:
         """End this session. From Kaimei API 1.11.0 its token stops working at once."""
