@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.24.1 — 2026-12-07
+
+For Kaimei API 1.15.1 (any API works as with 0.24.0). Distributed training's per-layer numbers, and a copy of the
+API's health detectors.
 
 ### Fixed
 
