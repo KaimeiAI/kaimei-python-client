@@ -15,6 +15,10 @@
   full sharding, FSDP2 on a 1-D mesh and ZeRO-3 were right before and are unchanged.
 - **The mislabeled-examples finding about one example** read "1 example were never predicted as their label"; it
   now agrees in number. (The health detectors are a copy of the API's; the API changes with it.)
+- **The health detectors' copy follows the API's**: once a run overfits, the mislabeled-examples check judges its
+  examples up to where the validation loss was best, so wrong labels the model later learned by heart are still
+  found (`kaimei.train.health._detectors.memorising_from`). That check runs in the API; the client's own checks are
+  unchanged.
 
 ## 0.24.0 — 2026-12-07
 
