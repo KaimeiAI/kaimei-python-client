@@ -19,6 +19,10 @@ Bugs the training showcase found on real runs. Any API works; the project's heal
 - **An import into one Kaimei server made importing into another skip the runs.** `kaimei import` remembered what it
   had uploaded in one state file for every server, so a trial import into a test server made the real import report
   "already imported". A server other than Kaimei's own now keeps a state file of its own; production's is unchanged.
+- **A random-plane landscape around a parameter vector was flat.** Filter normalisation leaves one-dimensional tensors
+  (biases) still, as is usual, so a model that is only vectors, such as a SciPy fit's parameters, got two zero
+  directions and a plane of one repeated value. Such a model now moves each number in proportion to its own size,
+  and its plane spans ±10% unless `ranges=` says otherwise. Networks are unchanged.
 - **Kaimei refused the structure of a PyTorch network on flat vectors.** With no feature names, the module reader
   gave the network one input, so a checkpoint of `nn.Sequential(nn.Linear(784, 256), ...)` was refused ("Weight
   shape (256, 784) does not accept 1 inputs"). The inputs now come from a one-dimensional `input_shape`, or from the

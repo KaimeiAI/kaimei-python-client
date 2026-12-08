@@ -7,6 +7,7 @@
 3. The client's own health checks judged at ``normal`` whatever the project's settings said.
 4. An import into one Kaimei server (a scratch API, say) made an import into another skip the runs.
 5. A PyTorch network on flat vectors was described with one input, so Kaimei refused its checkpoint structure.
+6. A random plane around a model that is one parameter vector (SciPy) was flat: every direction was zero.
 """
 
 from __future__ import annotations
@@ -138,3 +139,21 @@ def test_a_flat_input_network_is_read_with_its_inputs(width: int) -> None:
     shaped = extract_structure(nn.Sequential(nn.Linear(width, 4)), via="native", input_shape=[width]).spec
     assert len(shaped["feature_names"]) == width
     assert math.isfinite(float(first["weight"][0][0]))
+
+
+# --- 6. a model that is one parameter vector -------------------------------------------------------------------------
+
+
+def test_a_random_plane_around_a_parameter_vector_is_not_flat(tmp_path: Path) -> None:
+    np = pytest.importorskip("numpy")
+    target = np.array([4.0, -2.0, 1.5, 2.0, 1.5, 8.0])
+
+    def loss(p: Any) -> float:
+        return float(np.sum((np.asarray(p) - target) ** 2 * np.arange(1, 7)))
+
+    run = kaimei.init(dir=tmp_path, sync="offline", **OPTIONS)
+    found = run.landscape("random-plane", model=target.copy(), loss=loss, resolution=9)
+    grid = np.array(found["grid"]["loss"], float)
+    assert found["ranges"] == [[-0.1, 0.1], [-0.1, 0.1]]
+    assert grid.max() > grid.min() and abs(grid[4, 4]) < 1e-12 and np.isfinite(grid).all()
+    run.finish()
