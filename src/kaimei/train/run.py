@@ -1049,6 +1049,10 @@ class Run(Listener):
 
     def _on_created(self, run: Mapping[str, Any]) -> None:
         self._server_name = run.get("name") or self._server_name
+        # The project's health settings (an older API sends none), so the client's own checks judge as the API does.
+        health = getattr(self, "_health", None)
+        if health is not None:
+            health.configure(run.get("health"))
 
     def _on_answer(self, stop_requested: bool, findings: List[Dict[str, Any]]) -> None:
         if stop_requested:

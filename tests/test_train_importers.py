@@ -213,8 +213,11 @@ def test_tensorboard_add_hparams_folder_belongs_to_its_run(tmp_path: Path) -> No
 # --- MLflow --------------------------------------------------------------------------------------------------------------
 
 
-def test_an_mlruns_folder_written_by_mlflow(tmp_path: Path) -> None:
+def test_an_mlruns_folder_written_by_mlflow(tmp_path: Path, monkeypatch: Any) -> None:
     mlflow = pytest.importorskip("mlflow")
+    # MLflow 3.18 and later write a ./mlruns folder (what older setups have, and what kaimei import reads) only when
+    # asked to.
+    monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
     store = tmp_path / "mlruns"
     mlflow.set_tracking_uri(store.as_uri())
     mlflow.set_experiment("churn")

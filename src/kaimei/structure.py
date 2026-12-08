@@ -2882,6 +2882,10 @@ def _read_torch_module(
     image = _torch_image_shape(estimator, input_shape)
     if image is not None:
         return _torch_image_spec(estimator, names, task, framework, image, preprocess, torch)
+    if not names:
+        width = _torch_flat_width(estimator, input_shape, torch)
+        if width:
+            names = [f"x{i}" for i in range(width)]
     traced = _torch_traced_tabular(estimator, names, task, framework, torch)
     if traced is not None:
         return traced
@@ -2961,6 +2965,24 @@ def _read_torch_module(
     if unsupported:
         spec["approximate"] = True
     return spec
+
+
+def _torch_flat_width(estimator: Any, input_shape: Optional[Sequence[int]], torch: Any) -> Optional[int]:
+    """How many inputs a module on flat vectors takes, when no feature names say: a one-dimensional ``input_shape``,
+    else the first ``Linear`` layer's ``in_features`` when nothing before it but flattening, dropout or an identity
+    changes the width. ``None`` when it can't be told (a model is then read with one input)."""
+    if input_shape is not None and len(input_shape) == 1 and int(input_shape[0]) > 0:
+        return int(input_shape[0])
+    nn = torch.nn
+    passing = (nn.Flatten, nn.Dropout, nn.Identity)
+    for module in estimator.modules():
+        if module is estimator or list(module.children()):
+            continue
+        if isinstance(module, nn.Linear):
+            return int(module.in_features) if int(module.in_features) > 0 else None
+        if not isinstance(module, passing):
+            return None
+    return None
 
 
 def _layers_line_up(layers: List[Dict[str, Any]], width: int) -> bool:

@@ -44,6 +44,7 @@ from typing import (
     Union,
 )
 
+from ..._http import DEFAULT_BASE_URL
 from .._util import (
     atomic_write_json,
     iso,
@@ -548,7 +549,8 @@ class Outcome:
 
 
 class ImportState:
-    """``imports/<tool>-<scope hash>.json``: each source run's Kaimei run id and how far its import got."""
+    """``imports/<tool>-<scope hash>.json``: each source run's Kaimei run id, how far its import got, and the Kaimei
+    servers it was uploaded to (``servers``, their base URLs)."""
 
     def __init__(self, root: Path, tool: str, scope: str) -> None:
         digest = hashlib.sha256(scope.encode("utf-8")).hexdigest()[:12]
@@ -568,6 +570,24 @@ class ImportState:
         entry.update(values)
         entry["updated_at"] = iso()
         atomic_write_json(self.path, self.data)
+
+
+def _server(client: Any) -> str:
+    """The base URL ``client`` talks to."""
+    transport = getattr(client, "_transport", None)
+    url = getattr(transport, "base_url", None) or getattr(client, "base_url", None) or DEFAULT_BASE_URL
+    return str(url).rstrip("/")
+
+
+def _uploaded_here(entry: Dict[str, Any], server: str, client: "Kaimei", run_id: str) -> bool:
+    """Whether this run is already in the Kaimei at ``server``. An upload to another server (a trial import into a test
+    server, say) doesn't count; a state file from before servers were recorded is checked with Kaimei itself."""
+    if entry.get("status") != "uploaded":
+        return False
+    servers = entry.get("servers")
+    if isinstance(servers, list) and server in servers:
+        return True
+    return _in_kaimei(client, run_id)
 
 
 def _in_kaimei(client: "Kaimei", run_id: str) -> bool:
@@ -599,11 +619,12 @@ def import_runs(
 
     root = journal_root(dir)
     root.mkdir(parents=True, exist_ok=True)
-    state = ImportState(root, importer.tool, importer.scope)
     if client is None and not offline:
         from ...client import Kaimei
 
         client = Kaimei(max_retries=2)
+    state = ImportState(root, importer.tool, importer.scope)
+    server = _server(client) if client is not None and not offline else None
     results: List[Outcome] = []
     for source in importer.runs():
         if limit is not None and len(results) >= limit:
@@ -616,13 +637,20 @@ def import_runs(
             if say:
                 say(str(results[-1]))
             continue
-        if entry.get("status") == "uploaded" or (entry.get("status") == "read" and offline):
+        if offline or client is None:
+            done = entry.get("status") in ("uploaded", "read")
+        else:
+            assert server is not None
+            done = _uploaded_here(entry, server, client, run_id)
+            if done and server not in (entry.get("servers") or []):
+                state.set(source.id, servers=[*(entry.get("servers") or []), server])
+        if done:
             results.append(Outcome(source.id, run_id, "already imported", int(entry.get("points") or 0), source.name))
             if say:
                 say(str(results[-1]))
             continue
         if not entry and client is not None and not offline and _in_kaimei(client, run_id):
-            state.set(source.id, run_id=run_id, status="uploaded", points=0)
+            state.set(source.id, run_id=run_id, status="uploaded", points=0, servers=[str(server)])
             results.append(Outcome(source.id, run_id, "already in Kaimei", name=source.name))
             if say:
                 say(str(results[-1]))
@@ -647,7 +675,7 @@ def import_runs(
         else:
             synced = sync_journal(directory, client, progress=progress, stream=stream or sys.stderr)
             if synced.outcome.startswith(("uploaded", "up to date")):
-                state.set(source.id, status="uploaded")
+                state.set(source.id, status="uploaded", servers=sorted({*(entry.get("servers") or []), str(server)}))
                 results.append(Outcome(source.id, run_id, "imported", points, source.name))
             else:
                 results.append(Outcome(source.id, run_id, synced.outcome, points, source.name))

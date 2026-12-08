@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+Bugs the training showcase found on real runs. Any API works; the project's health settings need an API that sends them (older ones leave the checks at `normal`).
+
+### Fixed
+
+- **A second run in the same process stayed at step 0.** `kaimei.autolog()` numbered PyTorch optimizers once per
+  process, so while the first run's optimizer was alive (a notebook kernel, a script with two runs) the second run's
+  optimizer counted as its second one: its steps never moved, every point and data-map evaluation was stamped step 0,
+  and its losses went to `train/loss/opt1` and `opt/lr/opt1`. Each run now numbers its own optimizers.
+- **ReLU layers dead from the start went unreported.** The `dead_units` check fired only when a layer's share of zero
+  outputs rose during training, so a layer dead from its first capture (biases initialised far negative, say) never
+  counted. It now does, and says the units never came alive. (The detectors are a copy of the API's; it changes too.)
+- **The client's own health checks ignored the project's settings.** The five checks that can stop a run with no
+  network judged at `normal` sensitivity whatever the project said. They now take the sensitivity, and each
+  detector's own, that Kaimei answers with when the run is created.
+- **An import into one Kaimei server made importing into another skip the runs.** `kaimei import` remembered what it
+  had uploaded in one state file for every server, so a trial import into a test server made the real import report
+  "already imported". A server other than Kaimei's own now keeps a state file of its own; production's is unchanged.
+- **Kaimei refused the structure of a PyTorch network on flat vectors.** With no feature names, the module reader
+  gave the network one input, so a checkpoint of `nn.Sequential(nn.Linear(784, 256), ...)` was refused ("Weight
+  shape (256, 784) does not accept 1 inputs"). The inputs now come from a one-dimensional `input_shape`, or from the
+  first `Linear` layer when nothing before it but flattening, dropout or an identity changes the width.
+
 ## 0.24.1 — 2026-12-07
 
 For Kaimei API 1.15.1 (any API works as with 0.24.0). Distributed training's per-layer numbers, and a copy of the
