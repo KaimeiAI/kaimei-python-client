@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import contextvars
 import datetime as _dt
 import inspect
 import json
@@ -1045,6 +1046,10 @@ def _extract_by_route(
             raise _not_converted_as_asked(asked, reasons, converted)
     refused: Optional[StructureError] = None
     native: Optional[Dict[str, Any]] = None
+    # A module given a sample is read from it, through the conversion, as before 0.25.0: the width the readers would
+    # guess for a module on flat vectors would give an exact reading that leaves out what the sample and the labels
+    # say (one logit and two labels is a yes-or-no answer, not a number).
+    guessing = _GUESS_FLAT_WIDTH.set(sample is None)
     try:
         native = _extract_raw(estimator, feature_names, task, framework, input_shape, preprocess, check_rows)
     except StructureError as exc:
@@ -1053,6 +1058,8 @@ def _extract_by_route(
         if exc.code not in _ONNX_MAY_READ or (exc.param in _CALLER_ARGUMENTS and not unnamed):
             raise
         refused = exc
+    finally:
+        _GUESS_FLAT_WIDTH.reset(guessing)
     if native is not None and not _better_through_onnx(native, estimator):
         if kept is not None:
             kept.pop("onnx", None)  # a conversion that was tried and not used is not what was read
@@ -2903,7 +2910,7 @@ def _read_torch_module(
     image = _torch_image_shape(estimator, input_shape)
     if image is not None:
         return _torch_image_spec(estimator, names, task, framework, image, preprocess, torch)
-    if not names:
+    if not names and _GUESS_FLAT_WIDTH.get():
         width = _torch_flat_width(estimator, input_shape, torch)
         if width:
             names = [f"x{i}" for i in range(width)]
@@ -2986,6 +2993,10 @@ def _read_torch_module(
     if unsupported:
         spec["approximate"] = True
     return spec
+
+
+#: Off while :func:`extract_structure` reads a module the caller gave a ``sample`` for (see there).
+_GUESS_FLAT_WIDTH: contextvars.ContextVar[bool] = contextvars.ContextVar("kaimei_guess_flat_width", default=True)
 
 
 def _torch_flat_width(estimator: Any, input_shape: Optional[Sequence[int]], torch: Any) -> Optional[int]:

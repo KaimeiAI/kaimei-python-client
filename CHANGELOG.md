@@ -91,7 +91,8 @@ the API lacks them and do nothing.
 - **Kaimei refused the structure of a PyTorch network on flat vectors.** With no feature names, the module reader
   gave the network one input, so a checkpoint of `nn.Sequential(nn.Linear(784, 256), ...)` was refused ("Weight
   shape (256, 784) does not accept 1 inputs"). The inputs now come from a one-dimensional `input_shape`, or from the
-  first `Linear` layer when nothing before it but flattening, dropout or an identity changes the width.
+  first `Linear` layer when nothing before it but flattening, dropout or an identity changes the width. A network
+  given a `sample` is still read from the sample, as before, so its labels and output still decide its task.
 
 ## 0.24.1 — 2026-12-07
 
