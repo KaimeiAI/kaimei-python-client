@@ -151,3 +151,29 @@ class Runs(Resource):
     def create_landscape(self, run_id: str, body: Mapping[str, Any]) -> APIObject:
         """Attach a landscape computed elsewhere (``kaimei.train.landscape.calculate`` makes the body)."""
         return self._post(f"/v1/runs/{run_id}/landscapes", dict(body))
+
+    def checkpoints(self, run_id: str) -> Any:
+        """The run's checkpoints, oldest step first; each one's ``model`` is ``{id, slug, name, registered}`` or None."""
+        return self._get(f"/v1/runs/{run_id}/checkpoints")
+
+    def register_checkpoint(
+        self,
+        run_id: str,
+        checkpoint_id: str,
+        *,
+        name: Optional[str] = None,
+        slug: Optional[str] = None,
+        project: Optional[str] = None,
+        description: Optional[str] = None,
+        link: bool = True,
+    ) -> APIObject:
+        """Make a checkpoint's model (``ckp_…``) a registered model of the workspace and return it: listed, counted in
+        the plan's models and kept when the run is deleted. Left out, ``name`` is the run's, ``slug`` is made from the
+        name, ``project`` is the run's and ``description`` names the run and step; with ``link`` the run is linked to
+        the new model. Kaimei must be able to run the checkpoint (recorded with ``upload="structure"``); it answers
+        ``409 checkpoint_not_runnable`` for one whose weights were summarised, ``checkpoint_structure_missing`` before
+        its structure arrived, ``checkpoint_without_model`` and ``checkpoint_already_registered``. Needs API 1.18.0
+        or later (an older one answers 404)."""
+        body = compact({"name": name, "slug": slug, "project": project, "description": description}) or {}
+        body["link"] = bool(link)
+        return self._post(f"/v1/runs/{run_id}/checkpoints/{checkpoint_id}/register", body)

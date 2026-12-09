@@ -130,6 +130,10 @@ class FakeKaimei:
         self.blob_posts: List[str] = []
         self.object_gets: List[Dict[str, str]] = []
         self.artifact_uses: List[Tuple[str, str]] = []
+        #: An API from before ``model`` on ``POST /v1/runs``: it ignores the field (``PATCH`` still links).
+        self.create_ignores_model = False
+        #: Every checkpoint registration asked for: (run id, checkpoint id, body).
+        self.registrations: List[Tuple[str, str, Dict[str, Any]]] = []
 
     # --- clients -------------------------------------------------------------------------------------------------
 
@@ -275,6 +279,8 @@ class FakeKaimei:
             return 200, {}, {"object": "list", "data": rows}
         if tail == "export" and method == "GET":
             return 200, {"Content-Type": "application/zip"}, self._export(run)
+        if tail == "checkpoints" and method == "POST" and parts[5:] == ["register"] and len(parts) == 6:
+            return self._register(run, parts[4], json.loads(content) if content else {})
         if tail == "checkpoints" and method == "POST":
             return self._checkpoint(run, json.loads(content))
         if tail == "checkpoints" and method == "GET":
@@ -360,6 +366,28 @@ class FakeKaimei:
         }
         run["checkpoints"].append(checkpoint)
         return 201, {}, checkpoint
+
+    def _register(self, run: Dict[str, Any], checkpoint_id: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
+        """``POST /v1/runs/{id}/checkpoints/{checkpoint}/register`` (contract §17), with its refusals."""
+        self.registrations.append((run["id"], checkpoint_id, body))
+        checkpoint = next((c for c in run["checkpoints"] if c["id"] == checkpoint_id), None)
+        if checkpoint is None:
+            return _error(404, "checkpoint_not_found", f"No checkpoint '{checkpoint_id}' in run {run['id']}.")
+        if not checkpoint.get("model"):
+            return _error(409, "checkpoint_without_model", 'No model to register. Record it with upload="structure".')
+        model = self.models_made[checkpoint["model"]["id"]]
+        if model["status"] != "checkpoint":
+            return _error(409, "checkpoint_already_registered", "Already registered.", details={"model": {"id": model["id"]}})
+        if model["structure"] is None:
+            return _error(409, "checkpoint_structure_missing", "Its structure hasn't been uploaded yet.")
+        if model["structure"].get("weights") == "summary":
+            return _error(409, "checkpoint_not_runnable", 'Weights summarised. Record it with upload="structure".')
+        model["status"] = "active"
+        model["name"] = body.get("name") or run["name"]
+        model["slug"] = body.get("slug") or model["name"]
+        if body.get("link", True):
+            run["model"] = model["slug"]
+        return 201, {}, {"object": "model", "id": model["id"], "slug": model["slug"], "name": model["name"], "status": "active"}
 
     def _probe_results(self, run: Dict[str, Any], body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
         probe_set = self.probe_sets.get(str(body.get("probe_set")))
@@ -467,6 +495,8 @@ class FakeKaimei:
                 return _error(404, "sweep_not_found", "No such sweep in this workspace.", param="sweep")
         if run_id in self.taken:
             return _error(409, "run_id_taken", "That run id is taken.")
+        if body.get("model") and not self.create_ignores_model and not self._known_model(body["model"]):
+            return _error(404, "model_not_found", f"No model found for '{body['model']}'.", param="model")
         if run_id in self.runs:
             run = self.runs[run_id]
             if body.get("resume"):
@@ -509,12 +539,18 @@ class FakeKaimei:
             "checkpoints": [],
             "probe_results": [],
             "sweep": None,
+            "model": None if self.create_ignores_model else body.get("model"),
         }
         if sweep is not None:
             self._link(self.runs[run_id], sweep)
         return 201, {}, self._public(self.runs[run_id])
 
+    def _known_model(self, ref: str) -> bool:
+        return ref in self.models or any(ref in (m["id"], m["slug"]) for m in self.models_made.values())
+
     def _patch(self, run: Dict[str, Any], body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
+        if body.get("model") and not self._known_model(body["model"]):
+            return _error(404, "model_not_found", f"No model found for '{body['model']}'.", param="model")
         run["patches"].append(body)
         for key, value in body.items():
             if key in ("config", "environment"):
@@ -873,6 +909,7 @@ class FakeKaimei:
                 else {}
             ),
             "project": None,
+            "model": {"slug": run["model"]} if run.get("model") else None,
             "updated_at": "2026-12-05T00:00:00+00:00",
         }
         if not self.no_sweep_routes:

@@ -338,6 +338,8 @@ class Uploader:
         self.run_id: str = manifest["run_id"]
         #: Kaimei answered that the run's sweep isn't there: the run is created without it.
         self._sweep_refused = False
+        #: The model in the create body isn't in the workspace: the run is created without it.
+        self._model_refused = False
         self.writer: str = manifest["writer"]
         self.client = client
         self.live = live
@@ -706,6 +708,8 @@ class Uploader:
             body["sync"] = self.create_sync
         if self._sweep_refused:
             body.pop("sweep", None)
+        if self._model_refused:
+            body.pop("model", None)
         status, data, headers = self._send_json("POST", "/v1/runs", body)
         if status in (200, 201):
             self.state["created"] = True
@@ -717,6 +721,10 @@ class Uploader:
                 self.listener._on_created(data)
                 if data.get("stop_requested"):
                     self.listener._on_answer(True, [])
+            if status == 201 and body.get("model") and isinstance(data, dict) and not data.get("model"):
+                # An API from before `model` on create ignored it, so the new run isn't linked: link it the way that
+                # API can.
+                self._link_after_create(str(body["model"]))
             return
         err = _error(data)
         if status == 409 and err.get("code") == "run_id_taken":
@@ -724,6 +732,15 @@ class Uploader:
                 f"run id {self.run_id} is already used in another workspace, so it can't be uploaded here. Its "
                 f"journal stays at {self.dir}."
             )
+        if status == 404 and err.get("code") == "model_not_found" and body.get("model"):
+            # The run goes on unlinked rather than not at all.
+            log.warning(
+                "Kaimei: there's no model %s in this workspace, so run %s is recorded without a link to it.",
+                body.get("model"),
+                self.run_id,
+            )
+            self._model_refused = True
+            raise _Retry(0.0)
         if status == 404 and err.get("code") == "sweep_not_found" and body.get("sweep"):
             # The run goes on without its sweep rather than not at all.
             log.warning(
@@ -741,6 +758,19 @@ class Uploader:
         if status in (400, 422):
             raise _Disable(f"Kaimei refused to create run {self.run_id}: {err.get('message') or status}.")
         self._refused(status, data, headers)
+
+    def _link_after_create(self, model: str) -> None:
+        try:
+            status, data, _headers = self._send_json("PATCH", f"/v1/runs/{self.run_id}", {"model": model})
+        except _Retry:
+            status, data = 0, None
+        if status != 200:
+            log.warning(
+                "Kaimei: run %s couldn't be linked to model %s: %s",
+                self.run_id,
+                model,
+                _error(data).get("message") or f"HTTP {status}",
+            )
 
     def _heartbeat(self) -> None:
         status, data, headers = self._send_json(
@@ -899,7 +929,11 @@ class Uploader:
         record = records[0]
         if record.type == T_PATCH:
             status, data, headers = self._send_json("PATCH", f"/v1/runs/{self.run_id}", record.header)
-            if status in (400, 422):
+            refused = status in (400, 422)
+            # A model or project this workspace doesn't have: that change is left out, not the run (404 run_not_found
+            # is the run itself, below).
+            refused = refused or (status == 404 and _error(data).get("code") in ("model_not_found", "project_not_found"))
+            if refused:
                 log.warning("Kaimei: refused a change to run %s: %s", self.run_id, _error(data).get("message"))
                 status = 200
         elif record.type == T_FILE:
