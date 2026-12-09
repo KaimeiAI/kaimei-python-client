@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.26.0 — 2026-12-09
+
+For Kaimei API 1.19.0: training runs linked to registered models. Against an older API, `kaimei.init(model=)` links the
+run with a `PATCH` instead and `run.register_checkpoint` is refused, as the API lacks the route.
 
 ### Added
 
@@ -19,7 +22,7 @@
   (`checkpoint_not_runnable`). Unlike logging it raises: the API's refusal as a `KaimeiError` with its `code`, and
   `RuntimeError` offline, without an API key, or when the checkpoint wasn't sent in time.
   `client.runs.checkpoints(run_id)` and `client.runs.register_checkpoint(run_id, checkpoint_id, ...)` call the routes
-  directly. The register route and `model` on create need the API release after 1.18.0.
+  directly. The register route needs API 1.19.0.
 
 ## 0.25.0 — 2026-12-09
 
