@@ -35,7 +35,7 @@ from .resources.sweeps import Sweeps
 if TYPE_CHECKING:
     from .logger import BackgroundLogger
 
-__version__ = "0.24.1"
+__version__ = "0.25.0"
 
 
 class Kaimei:

@@ -71,3 +71,51 @@ jobs:
         env:
           TF_CPP_MIN_LOG_LEVEL: "3"
         run: pytest
+
+  training:
+    # Each training adapter with its own framework installed, so no adapter's tests are skipped for want of it: the
+    # jobs above have PyTorch, transformers, accelerate, XGBoost and LightGBM (onnx) and TensorFlow Keras and JAX
+    # (frameworks), but not Lightning, CatBoost, Optuna, Stable-Baselines3, Keras on PyTorch, MLflow or W&B. One
+    # group per job keeps their pins apart; each runs the training tests only. The versions are the ones the
+    # training showcase (kaimei-demo-suite/showcase) ran on.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: lightning
+            packages: lightning==2.6.6 tensorboard==2.22.0
+            torch: true
+          - group: keras-on-torch
+            packages: keras==3.16.0
+            torch: true
+            keras_backend: torch
+          - group: trees-and-sweeps
+            packages: xgboost==3.4.1 lightgbm==4.7.0 catboost==1.2.10 scikit-learn==1.9.1 scipy==1.18.1 optuna==5.1.0
+            torch: false
+          - group: reinforcement-learning
+            packages: stable-baselines3==2.9.2 gymnasium==1.4.0
+            torch: true
+          - group: migrations
+            packages: tensorboard==2.22.0 tensorboardX mlflow-skinny==3.18.0 wandb pyarrow==26.0.1
+            torch: true
+          - group: jax
+            packages: jax==0.12.1 flax==0.12.12 optax==0.2.9
+            torch: false
+    name: training (${{ matrix.group }})
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package with ${{ matrix.group }}
+        run: |
+          python -m pip install -U pip
+          if [ "${{ matrix.torch }}" = "true" ]; then
+            python -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
+          fi
+          python -m pip install -e ".[dev,train]" ${{ matrix.packages }}
+      - name: Training tests
+        env:
+          KERAS_BACKEND: ${{ matrix.keras_backend || 'tensorflow' }}
+        run: pytest tests/test_train_*.py -rs

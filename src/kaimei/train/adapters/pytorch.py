@@ -34,7 +34,7 @@ from . import Patches
 _patches = Patches()
 _handles: List[Any] = []
 _local = threading.local()
-_state: Dict[str, Any] = {"optimizers": weakref.WeakKeyDictionary(), "lr": {}, "last": None, "since": 0}
+_state: Dict[str, Any] = {"run": None, "optimizers": weakref.WeakKeyDictionary(), "next": 0, "lr": {}, "last": None, "since": 0}
 DRIVER = "pytorch"
 LR_EVERY = 50
 PERF_EVERY = 10
@@ -53,6 +53,27 @@ def _run() -> Any:
     return run
 
 
+def _for_run(run: Any) -> None:
+    """Optimizer numbers, remembered learning rates and step timing belong to one run: a second run in the same
+    process starts again at optimizer 0, even while the first run's optimizer is still alive."""
+    owner = _state["run"]
+    if owner is not None and owner() is run:
+        return
+    try:
+        _state["run"] = weakref.ref(run)
+    except TypeError:  # pragma: no cover - a run that can't be weakly referenced
+        _state["run"] = lambda: run
+    _clear()
+
+
+def _clear() -> None:
+    _state["optimizers"] = weakref.WeakKeyDictionary()
+    _state["next"] = 0
+    _state["lr"] = {}
+    _state["last"] = None
+    _state["since"] = 0
+
+
 def _losses() -> List[Any]:
     losses = getattr(_local, "losses", None)
     if losses is None:
@@ -67,9 +88,11 @@ def _post_step(optimizer: Any, args: Any, kwargs: Any) -> None:
         if run is None:
             losses.clear()
             return
+        _for_run(run)
         known = _state["optimizers"]
         if optimizer not in known:
-            known[optimizer] = len(known)
+            known[optimizer] = _state["next"]
+            _state["next"] += 1
         index = known[optimizer]
         primary = index == 0
         if primary:
@@ -313,9 +336,8 @@ def disable() -> None:
         except Exception:  # noqa: BLE001
             pass
     _patches.restore()
-    _state["optimizers"] = weakref.WeakKeyDictionary()
-    _state["lr"] = {}
-    _state["last"] = None
+    _state["run"] = None
+    _clear()
     _losses().clear()
 
 
