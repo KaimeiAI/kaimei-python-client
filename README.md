@@ -850,8 +850,10 @@ buffer, a background thread writes it to a local journal every second, and anoth
 
 **What `log` takes.** Python and NumPy numbers; one-value tensors from PyTorch, JAX and TensorFlow (read off the
 training thread, so no device sync); arrays and multi-value tensors, which become distributions (9 quantiles and a
-64-bin histogram); `kaimei.Image`, `kaimei.Text` and `kaimei.Table`, which become run files; nested dicts, as
-`outer/inner` keys. Without `step=`, an adapter's optimizer step is used; with none, each call takes the next step,
+64-bin histogram); `kaimei.Image`, `kaimei.Text` and `kaimei.Table`, which become run files, and
+`kaimei.train.RawFile(data, kind="artifact", extension=".pt")` for any other bytes; nested dicts, as
+`outer/inner` keys. A file over 16 MB (up to 5 GB), or one made with `upload="object"`, goes straight to the API's
+object storage; an API without object storage says so once, and larger files then stay in the run's journal. Without `step=`, an adapter's optimizer step is used; with none, each call takes the next step,
 as in W&B (`commit=False` adds to the current one). `epoch=` also records `axis/epoch`.
 
 **Other run calls.** `run.config` (dict-like; text under secret-looking keys such as `api_key`, `token` or
@@ -951,15 +953,77 @@ training: their predictions are computed here at every epoch (or `"eval"`, `"che
 sent for data maps and per-example learning curves. PyTorch outputs become class probabilities (softmax or sigmoid)
 or values; Keras uses `predict`, scikit-learn `predict_proba` or `predict`, XGBoost and LightGBM the model at its
 current round. The adapters evaluate at their epochs and evaluations; a custom loop calls
-`run.evaluate_probes(model)`. Inputs leave the machine only with `send_inputs=True` (as a run file). Checkpoints and
-probe results are journal records like any other, so offline runs send them with `kaimei sync`, and each is sent
-once.
+`run.evaluate_probes(model)`. Inputs leave the machine only with `send_inputs=True` (as a run file) or
+`upload_inputs=True`. Checkpoints and probe results are journal records like any other, so offline runs send them
+with `kaimei sync`, and each is sent once.
+
+**Checkpoint filmstrip.** `run.probe(examples, labels, upload_inputs=True)` uploads the examples once, as an `.npz` of
+at most 16 MB (larger is skipped with one warning), and links them to the probe set; a later run of the same set and
+inputs finds them there and uploads nothing. With checkpoints recorded as `run.checkpoint(model, upload="structure")`,
+the dashboard's Checkpoints tab then shows a strip of one example explained by each checkpoint's model, and how much
+each checkpoint relies on each input. Pass a dict named after the model's inputs (a DataFrame's columns are its
+names); one array feeds a model with one input, or a table's columns in order. An API too old for it is said once.
+
+### Sweeps
+
+A sweep searches hyperparameters with W&B's sweep configuration; Kaimei suggests each trial's values (`grid`,
+`random`, or `bayes`: a Gaussian process with expected improvement once five trials have finished) and each trial is
+an ordinary run linked to the sweep.
+
+```python
+sweep_id = kaimei.sweep({"method": "bayes", "metric": {"name": "val/loss", "goal": "minimize"},
+                         "parameters": {"lr": {"min": 1e-5, "max": 1e-1, "distribution": "log_uniform_values"},
+                                        "layers": {"values": [2, 3, 4]}}}, project="credit-risk")
+
+def train():
+    run = kaimei.init()                       # the trial's run: run.config holds its values (over any given)
+    ...
+    run.log({"val/loss": loss})
+
+kaimei.sweep_agent(sweep_id, train, count=20)       # until the sweep is done (grid tried, run_cap, stopped) or 20 trials
+```
+
+A trial's metric is its run's `metric.name` series (`last`, or `"summary": "best"`); `client.sweeps.retrieve(id)`
+lists each trial's values, run and metric, and the best. `kaimei.init(sweep=id)` links a run you start yourself, and
+the Optuna adapter links a study's trials with `track(objective, sweep=id)` or `kaimei.autolog(sweep=id)` (make the
+sweep with empty `parameters`: Optuna chooses the values). A trial whose function raises is finished `failed` and
+the agent goes on. An API without sweeps makes `kaimei.sweep` return None with one warning, and runs are recorded
+without their sweep.
+
+### Artifacts: datasets and models, versioned
+
+```python
+run.log_artifact("data/digits/", name="digits", type="dataset", aliases=["best"], metadata={"rows": 70000})
+run.log_artifact("model.safetensors", name="digit-net", type="model")
+
+path = run.use_artifact("digits:best")           # or "digits", "digits:v3", "other-project/digits:latest"
+train = load(path / "train.csv")
+```
+
+`run.log_artifact(path_or_dir, name, type="dataset", aliases=(), metadata=None)` logs a file or a folder as a new
+version of the artifact (versions `v0`, `v1`, …; `latest` always names the newest, any other alias one version at
+most). The files are read at the call, copied into the run's journal while they are hashed (streamed, never whole in
+memory), so the version is the files as they were then; the upload happens in the background and sends only the
+files Kaimei doesn't have, kept once per workspace by SHA-256. Logging the same files again makes no new version.
+Files up to 16 MB go through the API; larger ones (up to 5 GB) straight to its object storage.
+
+`run.use_artifact(ref, download=True)` records that the run used that version (its lineage shows which run logged
+it and which used it) and returns a local folder with its files, under the journal root (`kaimei-runs/.artifacts/`),
+each checked against its SHA-256; a copy already there is reused. Offline, or with an API without artifacts, it
+says so once and answers `None` (or the copy last downloaded); logged artifacts wait in the journal for
+`kaimei sync`. None of it raises into training.
 
 ### Moving to Kaimei
 
 **From W&B, one changed line.** `import kaimei.compat.wandb as wandb` runs a W&B script on Kaimei: `init`, `log`
 (numbers, tensors, `wandb.Image`, `wandb.Histogram`, `wandb.Table`), `config`, `summary`, `define_metric`, `watch`,
-`alert`, `finish` and `wandb.run` map onto a Kaimei run (`source: "wandb"`). For libraries that import `wandb`
+`alert`, `finish` and `wandb.run` map onto a Kaimei run (`source: "wandb"`), and `wandb.sweep` / `wandb.agent` onto
+Kaimei's sweeps (inside the agent's function, `wandb.init()` starts the trial's run and `wandb.config` holds its
+values). For libraries that import `wandb`
+`alert`, `finish` and `wandb.run` map onto a Kaimei run (`source: "wandb"`), and artifacts onto Kaimei artifacts:
+`wandb.Artifact(name, type, metadata=)` with `add_file`, `add_dir` and `add_reference` (the URI is recorded, never
+fetched), `run.log_artifact(artifact, aliases=[...])`, `run.use_artifact("name:alias")` and
+`artifact.download(root=)`. For libraries that import `wandb`
 themselves, such as the Hugging Face trainer with `report_to="wandb"`:
 
 ```python
@@ -968,7 +1032,9 @@ kaimei.compat.wandb.install()          # `import wandb` now finds Kaimei's modul
 ```
 
 `tee=True` (on `install`, `init` or `configure`, or `KAIMEI_WANDB_TEE=1`) keeps writing to W&B as well, so a team
-can run both for a while. Calls Kaimei doesn't do (artifacts, `wandb.plot`, sweeps, `Video`) warn once and do
+can run both for a while. Calls Kaimei doesn't do (artifacts, `wandb.plot`, `Video`) warn once and do
+can run both for a while (artifacts go to Kaimei only). Calls Kaimei doesn't do (`wandb.plot`, sweeps, `Video`,
+`Artifact.new_file`) warn once and do
 nothing; none of it ever raises into training. `configure(client=..., sync=..., dir=...)` passes options to the runs
 it makes.
 

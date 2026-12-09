@@ -21,9 +21,16 @@ What maps: ``init`` (project, name, config, tags, notes, group, job_type, id and
 ``"disabled"``, ``sync_tensorboard``), ``log`` (numbers, tensors, arrays, ``Image``, ``Histogram``, ``Table``;
 ``step`` and ``commit`` as W&B reads them; ``define_metric(step_metric=...)`` picks the step), ``config``,
 ``summary``, ``define_metric`` (``goal`` becomes the series' goal), ``watch`` (the module tree, and internals when
-the run captures them), ``alert`` (a finding of your own), ``finish``, and ``run`` with its attributes. Runs made
-here have ``source: "wandb"``. Anything else (artifacts, ``wandb.plot``, sweeps, ``Video``, ...) warns once and
-does nothing: it never stops training.
+the run captures them), ``alert`` (a finding of your own), ``finish``, ``run`` with its attributes, and sweeps
+(``sweep`` makes a Kaimei sweep from the same configuration, ``agent`` runs its trials: the function's
+``wandb.init()`` starts the trial's run and ``wandb.config`` holds its values). Runs made here have
+``source: "wandb"``. Anything else (artifacts, ``wandb.plot``, ``Video``, ...) warns once and does nothing: it never
+stops training.
+the run captures them), ``alert`` (a finding of your own), ``finish``, ``run`` with its attributes, and artifacts
+(``Artifact`` with ``add_file``, ``add_dir`` and ``add_reference``, ``run.log_artifact(artifact, aliases=)``,
+``run.use_artifact("name:alias")`` and ``artifact.download(root=)``, as Kaimei artifact versions). Runs made here
+have ``source: "wandb"``. Anything else (``wandb.plot``, sweeps, ``Video``, ...) warns once and does nothing: it
+never stops training.
 
 ``tee=True`` (on :func:`init`, :func:`install` or :func:`configure`, or ``KAIMEI_WANDB_TEE=1``) also sends every
 call to the real ``wandb``, so a team can run both for a while without changing its code twice. :func:`configure`
@@ -43,7 +50,18 @@ import re
 import sys
 import threading
 import types
-from typing import Any, Dict, Iterator, List, Mapping, MutableMapping, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    MutableMapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from ..train._util import log as _log
 from ..train._util import now_ms as _now_ms
@@ -182,7 +200,172 @@ class Settings(dict):
         return self.get(name)
 
 
-Artifact = _unsupported_class("Artifact")
+class Artifact:
+    """``wandb.Artifact``: files gathered with ``add_file``, ``add_dir`` and ``add_reference`` (a URI recorded, never
+    fetched), logged with ``run.log_artifact(artifact, aliases=[...])`` as a Kaimei artifact version. The files are
+    read when it is logged. Anything else W&B's artifacts do warns once and does nothing."""
+
+    def __init__(
+        self,
+        name: str,
+        type: str,
+        description: Optional[str] = None,
+        metadata: Optional[Mapping[str, Any]] = None,
+        incremental: bool = False,
+        use_as: Optional[str] = None,
+        **kwargs: Any,
+    ) -> None:
+        self.name = str(name)
+        self.type = str(type)
+        self.description = description
+        self.metadata: Dict[str, Any] = dict(metadata or {})
+        self.aliases: List[str] = []
+        self.version: Optional[str] = None
+        self.digest: Optional[str] = None
+        self.id: Optional[str] = None
+        self._files: List[Tuple[str, Any]] = []
+        self._references: List[Dict[str, str]] = []
+
+    def add_file(self, local_path: str, name: Optional[str] = None, is_tmp: Optional[bool] = False, **kwargs: Any) -> None:
+        """A file, at ``name`` in the artifact (its own name by default)."""
+        from pathlib import Path
+
+        path = Path(local_path)
+        if not path.is_file():
+            _warn_once(f"wandb-artifact-file:{local_path}", "Kaimei: artifact %r: no file %s; left out.", self.name, local_path)
+            return None
+        self._files.append(((name or path.name).replace("\\", "/").strip("/"), path))
+        return None
+
+    def add_dir(self, local_path: str, name: Optional[str] = None, **kwargs: Any) -> None:
+        """Every file under a folder, under ``name`` in the artifact (the top by default)."""
+        from ..train.artifacts import walk
+
+        try:
+            self._files.extend(walk(local_path, prefix=(name or "").replace("\\", "/")))
+        except OSError:
+            _warn_once(f"wandb-artifact-dir:{local_path}", "Kaimei: artifact %r: no folder %s; left out.", self.name, local_path)
+        return None
+
+    def add_reference(self, uri: Any, name: Optional[str] = None, checksum: bool = True, max_objects: Optional[int] = None) -> None:
+        """A URI Kaimei records (it never fetches it), at ``name`` in the artifact (the URI's last part by default)."""
+        text = str(uri)
+        path = name or text.rstrip("/").rsplit("/", 1)[-1] or "reference"
+        self._references.append({"path": path.replace("\\", "/").strip("/"), "ref": text})
+        return None
+
+    def add(self, obj: Any, name: str, **kwargs: Any) -> None:
+        _say_unsupported("Artifact.add")
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        _say_unsupported(f"Artifact.{name}")
+        return _Unsupported(f"Artifact.{name}")
+
+    def __repr__(self) -> str:
+        return f"<kaimei.compat.wandb Artifact {self.name} ({self.type})>"
+
+
+class _UsedArtifact(Artifact):
+    """What ``run.use_artifact`` gives: a version Kaimei holds; ``download(root=)`` fetches its files."""
+
+    def __init__(self, kaimei_run: Any, ref: str, version: Optional[Mapping[str, Any]]) -> None:
+        found = dict(version or {})
+        about = found.get("artifact") or {}
+        super().__init__(str(about.get("name") or ref.split(":", 1)[0]), str(about.get("type") or "unspecified"),
+                         description=found.get("description"), metadata=found.get("metadata") or {})
+        self._run = kaimei_run
+        self._ref = ref
+        self._found = found or None
+        self.version = found.get("label")
+        self.aliases = list(found.get("aliases") or [])
+        self.digest = found.get("digest")
+        self.id = found.get("id")
+        if self.version:
+            self.name = f"{self.name}:{self.version}"
+
+    @property
+    def qualified_name(self) -> str:
+        return self.name
+
+    def download(self, root: Optional[str] = None, **kwargs: Any) -> Optional[str]:
+        """The folder holding its files: ``root``, or the journal root's ``.artifacts/`` cache. None (said why) when
+        they can't be had."""
+        from pathlib import Path
+
+        from ..train import artifacts as _artifacts
+
+        if self._run is None:
+            return None
+        try:
+            http = self._run._http_client()
+            ref, project = _artifacts.split_ref(self._ref, self._run.project)
+            cache_root = Path(self._run.dir).parent
+            if self._found is not None and http is not None:
+                dest = Path(root) if root else _artifacts.cache_dir(cache_root, self._found)
+                _artifacts.download(http, self._found, dest)
+                if not root:
+                    _artifacts.remember(cache_root, ref, project, self._found, dest)
+                return str(dest)
+            cached = _artifacts.remembered(cache_root, ref, project)
+            if cached is not None:
+                return str(_artifacts.copy_tree(cached, Path(root)) if root else cached)
+            _warn_once(f"wandb-artifact-download:{self._ref}", "Kaimei: artifact %s can't be downloaded here.", self._ref)
+        except Exception as exc:  # noqa: BLE001 - never into training
+            _warn_once(f"wandb-artifact-download:{self._ref}", "Kaimei: couldn't download artifact %s: %s", self._ref, exc)
+        return None
+
+    def file(self, root: Optional[str] = None) -> Optional[str]:
+        """The path of its one file (W&B's ``artifact.file()``)."""
+        folder = self.download(root)
+        files = [e for e in (self._found or {}).get("manifest") or [] if isinstance(e, dict) and "ref" not in e]
+        if folder is None or len(files) != 1:
+            return None
+        return os.path.join(folder, *str(files[0]["path"]).split("/"))
+
+
+def _log_artifact(current: "Run", artifact_or_path: Any, name: Optional[str], type: Optional[str], aliases: Any) -> Any:
+    if current._kaimei is None:
+        return artifact_or_path
+    chosen = [aliases] if isinstance(aliases, str) else list(aliases or [])
+    if _tee:
+        _warn_once("wandb-tee-artifacts", "Kaimei: artifacts are recorded in Kaimei only; tee=True doesn't send them to W&B.")
+    if isinstance(artifact_or_path, Artifact):
+        artifact = artifact_or_path
+        logged = current._kaimei.log_artifact(
+            None,
+            name=artifact.name.split(":", 1)[0],
+            type=artifact.type,
+            aliases=chosen,
+            metadata=artifact.metadata,
+            description=artifact.description,
+            files=artifact._files,
+            references=artifact._references,
+        )
+    else:
+        from pathlib import Path
+
+        artifact = Artifact(name or Path(str(artifact_or_path)).name, type or "unspecified")
+        logged = current._kaimei.log_artifact(str(artifact_or_path), name=name, type=type or "unspecified", aliases=chosen)
+    if logged is not None:
+        artifact.digest = logged.get("digest")
+        artifact.aliases = ["latest", *chosen]
+    return artifact
+
+
+def _use_artifact(current: "Run", artifact_or_name: Any) -> Any:
+    if current._kaimei is None:
+        return _UsedArtifact(None, str(artifact_or_name), None)
+    from ..train import artifacts as _artifacts
+
+    ref = artifact_or_name.name if isinstance(artifact_or_name, Artifact) else str(artifact_or_name)
+    try:
+        version, _path = _artifacts.use(current._kaimei, ref, download_files=False)
+    except Exception as exc:  # noqa: BLE001
+        _warn_once(f"wandb-use-artifact:{ref}", "Kaimei: using artifact %s failed: %s", ref, exc)
+        version = None
+    return _UsedArtifact(current._kaimei, ref, version)
 
 
 # --- media -------------------------------------------------------------------------------------------------------------
@@ -535,8 +718,8 @@ class Run:
         return bool(self._kaimei is not None and self._kaimei._resumed)
 
     @property
-    def sweep_id(self) -> None:
-        return None
+    def sweep_id(self) -> Optional[str]:
+        return self._kaimei.sweep_id if self._kaimei is not None else None
 
     @property
     def start_time(self) -> float:
@@ -561,6 +744,17 @@ class Run:
 
     def alert(self, title: str, text: str, level: Any = None, wait_duration: Any = None) -> None:
         _alert(self, title, text, level, wait_duration)
+
+    def log_artifact(self, artifact_or_path: Any, name: Optional[str] = None, type: Optional[str] = None,
+                     aliases: Any = None, tags: Any = None) -> Any:
+        """``run.log_artifact``: an ``Artifact`` (or a file or folder, with ``name`` and ``type``) as a new Kaimei
+        artifact version, with ``aliases``."""
+        return _log_artifact(self, artifact_or_path, name, type, aliases)
+
+    def use_artifact(self, artifact_or_name: Any, type: Optional[str] = None, aliases: Any = None,
+                     use_as: Optional[str] = None) -> Any:
+        """``run.use_artifact("name:alias")``: records the use; ``.download(root=)`` fetches the files."""
+        return _use_artifact(self, artifact_or_name)
 
     def mark_preempting(self) -> None:
         if self._kaimei is not None:
@@ -1027,12 +1221,73 @@ def teardown(*args: Any, **kwargs: Any) -> None:
     pass
 
 
+def log_artifact(artifact_or_path: Any, name: Optional[str] = None, type: Optional[str] = None, aliases: Any = None,
+                 tags: Any = None) -> Any:
+    """``wandb.log_artifact``: ``run.log_artifact`` on the current run."""
+    current = _current("log_artifact")
+    return _log_artifact(current, artifact_or_path, name, type, aliases) if current is not None else artifact_or_path
+
+
+def use_artifact(artifact_or_name: Any, type: Optional[str] = None, aliases: Any = None, use_as: Optional[str] = None) -> Any:
+    """``wandb.use_artifact``: ``run.use_artifact`` on the current run."""
+    current = _current("use_artifact")
+    return _use_artifact(current, artifact_or_name) if current is not None else _UsedArtifact(None, str(artifact_or_name), None)
+
+
 def Api(*args: Any, **kwargs: Any) -> Any:  # noqa: N802 - W&B's name
     """W&B's public API, from the real ``wandb`` when it is installed (it reads W&B, not Kaimei)."""
     real = _load_real()
     if real is None:
         return _unsupported("Api")(*args, **kwargs)
     return real.Api(*args, **kwargs)
+
+
+# --- sweeps --------------------------------------------------------------------------------------------------------------
+
+
+def _client_options() -> Dict[str, Any]:
+    return {key: _options[key] for key in ("client", "api_key", "base_url") if _options.get(key) is not None}
+
+
+def sweep(sweep: Any, entity: Optional[str] = None, project: Optional[str] = None, prior_runs: Any = None) -> Optional[str]:
+    """``wandb.sweep``: a Kaimei sweep from the same configuration (a dict, or a function that returns one), and
+    its id. A configuration Kaimei refuses raises, as W&B's does; Kaimei out of reach says so once and gives None."""
+    from ..train.sweeps import sweep as kaimei_sweep
+
+    config = sweep() if callable(sweep) else sweep
+    project = project or _options.get("project") or os.environ.get("WANDB_PROJECT") or None
+    return kaimei_sweep(_as_dict(config), project=project, **_client_options())
+
+
+def agent(
+    sweep_id: Optional[str],
+    function: Optional[Callable[[], Any]] = None,
+    entity: Optional[str] = None,
+    project: Optional[str] = None,
+    count: Optional[int] = None,
+) -> None:
+    """``wandb.agent``: run ``function`` for each trial of the sweep, at most ``count`` times. Inside it
+    ``wandb.init()`` starts the trial's run and ``wandb.config`` holds the trial's values; the run is finished when
+    ``function`` returns. Without ``function`` (W&B's agent then runs the sweep's ``program``) it does nothing."""
+    if function is None:
+        _say_unsupported("agent without a function")
+        return
+    from ..train.sweeps import sweep_agent as kaimei_agent
+
+    def trial() -> None:
+        try:
+            function()
+        except BaseException:
+            current = run
+            if current is not None and not current._finished:
+                _finish_run(current, 1)
+            raise
+        current = run
+        if current is not None and not current._finished:
+            _finish_run(current, None)
+
+    project = project or _options.get("project") or os.environ.get("WANDB_PROJECT") or None
+    kaimei_agent(sweep_id, trial, count=count, project=project, **_client_options())
 
 
 def __getattr__(name: str) -> Any:
@@ -1155,6 +1410,7 @@ class _StubFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
             "Histogram": Histogram,
             "Table": Table,
             "AlertLevel": AlertLevel,
+            "Artifact": Artifact,
         }
         prefix = module.__name__
 
@@ -1246,6 +1502,7 @@ __all__ = [
     "Run",
     "Settings",
     "Table",
+    "agent",
     "alert",
     "config",
     "configure",
@@ -1255,10 +1512,13 @@ __all__ = [
     "install",
     "installed",
     "log",
+    "log_artifact",
     "login",
     "run",
     "summary",
+    "sweep",
     "uninstall",
     "unwatch",
+    "use_artifact",
     "watch",
 ]

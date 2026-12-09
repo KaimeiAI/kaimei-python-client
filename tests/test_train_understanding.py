@@ -395,3 +395,66 @@ def test_probe_arguments_are_checked_at_once(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         run.probe([[1.0]], every="hourly")
     run.finish()
+
+
+# --- probe inputs for the checkpoint filmstrip ----------------------------------------------------------------------
+
+
+def _npz_arrays(content: bytes) -> Dict[str, Any]:
+    import io
+
+    np = pytest.importorskip("numpy")
+    with np.load(io.BytesIO(content), allow_pickle=False) as packed:
+        return {name: packed[name] for name in packed.files}
+
+
+def test_probe_inputs_are_uploaded_once_and_linked_to_the_set(fake, tmp_path: Path) -> None:
+    np = pytest.importorskip("numpy")
+    x = np.arange(24, dtype=np.float32).reshape(6, 4)
+    labels = [0, 1, 0, 1, 1, 0]
+    run = _live(fake, tmp_path / "a", project="vision")
+    run.probe(x, labels=labels, classes=[0, 1], name="val", upload_inputs=True)
+    run.finish()
+    [registered] = fake.probe_sets.values()
+    [sent] = [f for f in fake.runs[run.id]["files"] if f.get("key") == "probes/val/inputs"]
+    assert sent["name"] == "inputs.npz" and sent["kind"] == "other"
+    assert registered["inputs"]["file"] == "rfl_1" and registered["inputs"]["run"] == run.id
+    assert np.array_equal(_npz_arrays(sent["file"])["x"], x)
+    # Another run of the same set and inputs finds them linked: nothing is uploaded again.
+    again = _live(fake, tmp_path / "b", project="vision")
+    again.probe(x, labels=labels, classes=[0, 1], name="val", upload_inputs=True)
+    again.finish()
+    assert len(fake.probe_sets) == 1 and fake.runs[again.id]["files"] == []
+
+
+def test_probe_inputs_by_name_and_too_large_or_an_old_api(fake, tmp_path: Path, caplog, monkeypatch) -> None:
+    np = pytest.importorskip("numpy")
+    columns = {"age": np.array([30, 41, 52]), "plan": np.array(["a", "b", "a"], dtype=object)}
+    run = _live(fake, tmp_path / "a")
+    run.probe(columns, labels=[0, 1, 1], classes=[0, 1], name="named", upload_inputs=True)
+    run.finish()
+    [sent] = fake.runs[run.id]["files"]
+    arrays = _npz_arrays(sent["file"])
+    assert arrays["age"].tolist() == [30, 41, 52] and arrays["plan"].tolist() == ["a", "b", "a"]
+
+    from kaimei.train import run as run_module
+
+    monkeypatch.setattr(run_module, "MAX_FILE_BYTES", 10)
+    big = _live(fake, tmp_path / "b")
+    with caplog.at_level(logging.WARNING, logger="kaimei"):
+        probe = big.probe(np.zeros((3, 2)), labels=[0, 1, 0], classes=[0, 1], name="big", upload_inputs=True)
+        big.finish()
+    assert probe.inputs_file is None and fake.runs[big.id]["files"] == []
+    assert sum("over the 0 MB a run file holds" in r.getMessage() for r in caplog.records) == 1
+    assert any(item["name"] == "big" for item in fake.probe_sets.values())  # the set itself still goes
+    monkeypatch.setattr(run_module, "MAX_FILE_BYTES", 16 * 1024 * 1024)
+
+    caplog.clear()
+    fake.probe_inputs_route = False
+    old = _live(fake, tmp_path / "c")
+    with caplog.at_level(logging.WARNING, logger="kaimei"):
+        old.probe(np.ones((2, 2)), labels=[0, 1], classes=[0, 1], name="old", upload_inputs=True)
+        old.log({"train/loss": 1.0})
+        old.finish()
+    assert fake.runs[old.id]["files"] == [] and fake.values(old.id, "train/loss") == [1.0]
+    assert sum("can't take probe inputs yet" in r.getMessage() for r in caplog.records) == 1

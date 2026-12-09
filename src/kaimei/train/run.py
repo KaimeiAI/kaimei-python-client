@@ -72,6 +72,8 @@ from .checkpoints import Checkpoint, metrics_at
 from .health import Health
 from .journal import (
     FILES_DIR,
+    T_ARTIFACT,
+    T_ARTIFACT_USE,
     T_CHECKPOINT,
     T_FILE,
     T_FINISH,
@@ -92,7 +94,7 @@ from .journal import (
     scalars_record,
     write_manifest,
 )
-from .media import MAX_FILE_BYTES, RawFile
+from .media import MAX_FILE_BYTES, MAX_OBJECT_BYTES, RawFile
 from .probes import Probe, ProbeInputs
 from .uploader import LIVE_POINTS, Listener, Progress, Uploader
 
@@ -255,6 +257,7 @@ class Run(Listener):
         source: str = "sdk",
         framework: Optional[str] = None,
         parent_run_id: Optional[str] = None,
+        sweep: Optional[str] = None,
         console: bool = True,
         environment: bool = True,
         code: Union[bool, str] = True,
@@ -356,6 +359,8 @@ class Run(Listener):
             }
             if project is not None:
                 create["project"] = project
+            if sweep:
+                create["sweep"] = str(sweep)
             manifest = {
                 "format": 1,
                 "run_id": run_id,
@@ -377,6 +382,9 @@ class Run(Listener):
         write_manifest(path, manifest)
         self.writer = manifest["writer"]
         self._manifest = manifest
+        #: The sweep this run is a trial of (``kaimei.sweep_agent`` sets it), and its trial's number once Kaimei says.
+        self.sweep_id: Optional[str] = manifest["create"].get("sweep")
+        self.sweep_trial: Optional[int] = None
 
         self._journal = JournalWriter(path)
         self._health = Health(meta={"sync": sync, "framework": self.framework})
@@ -422,6 +430,8 @@ class Run(Listener):
         self._console_on = bool(console)
 
         self._uploader: Optional[Uploader] = None
+        #: The client this run reports through (None offline, or without an API key): reads such as use_artifact.
+        self._client: Optional["Kaimei"] = None
         self._no_key = False
         #: The API this run reports to (its dashboard link comes from it).
         self._api = api_base_url(base_url, client)
@@ -463,6 +473,8 @@ class Run(Listener):
             from ..client import Kaimei
 
             client = Kaimei(api_key=api_key, base_url=base_url, max_retries=0)
+        if client._transport.api_key:
+            self._client = client
         if not client._transport.api_key:
             self._no_key = True
             warn_once(
@@ -882,6 +894,99 @@ class Run(Listener):
 
         return _landscape(self, kind, every=every, at=at, **options)
 
+    def log_artifact(
+        self,
+        path_or_dir: Union[None, str, "os.PathLike[str]"] = None,
+        name: Optional[str] = None,
+        type: str = "dataset",
+        aliases: Sequence[str] = (),
+        metadata: Optional[Mapping[str, Any]] = None,
+        *,
+        description: Optional[str] = None,
+        files: Sequence[Tuple[str, Union[str, "os.PathLike[str]"]]] = (),
+        references: Sequence[Mapping[str, Any]] = (),
+    ) -> Optional[APIObject]:
+        """Log a file or a folder as a new version of the artifact ``name`` (default: the file's or folder's name),
+        of ``type`` (``"dataset"``, ``"model"``, ...), with ``aliases`` (``latest`` always names the newest version)
+        and ``metadata``. ``files=[(path in the artifact, local file), ...]`` adds files by hand, and ``references``
+        URIs Kaimei records without fetching (``{"path", "ref"}``).
+
+        The files are read now and copied into the run's journal while they are hashed (streamed, never whole into
+        memory), so the version is the files as they are at this call; the upload happens in the background and
+        sends only the files Kaimei doesn't have. Logging the same files again makes no new version. Returns what
+        was recorded (name, files, size, digest), or None; never raises."""
+        try:
+            from . import artifacts as _artifacts
+
+            entries: List[Tuple[str, Path]] = [(str(path), Path(local)) for path, local in files or ()]
+            if path_or_dir is not None:
+                entries.extend(_artifacts.walk(path_or_dir))
+            chosen = name
+            if not chosen and path_or_dir is not None:
+                chosen = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(path_or_dir).resolve().name).strip("-.") or None
+            if not chosen:
+                warn_once("artifact-no-name", "Kaimei: log_artifact needs a name=; nothing was logged.")
+                return None
+            refs = [
+                {"path": str(item["path"]), "ref": str(item["ref"])}
+                for item in references or ()
+                if isinstance(item, Mapping) and item.get("path") and item.get("ref")
+            ]
+            header = _artifacts.stage(
+                self,
+                entries,
+                name=chosen,
+                type=type,
+                aliases=aliases,
+                metadata=metadata,
+                description=description,
+                references=refs,
+            )
+            if header is None:
+                return None
+            self._append(("A", header))
+            manifest = header["manifest"]
+            return APIObject(
+                {
+                    "object": "logged_artifact",
+                    "name": header["name"],
+                    "type": header["type"],
+                    "aliases": list(header["aliases"]),
+                    "files": len(manifest),
+                    "size": sum(int(entry.get("size") or 0) for entry in manifest if "ref" not in entry),
+                    "digest": header["digest"],
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            warn_once(
+                f"artifact-failed:{exc.__class__.__name__}",
+                "Kaimei: logging artifact %s failed and was skipped: %s",
+                name or path_or_dir,
+                exc,
+            )
+            return None
+
+    def use_artifact(self, ref: str, download: bool = True) -> Optional[Path]:
+        """Use a version of an artifact: ``"name"`` (its newest), ``"name:v3"``, ``"name:alias"``, optionally
+        ``"project/name:alias"`` (this run's project by default). Records that this run used it, and with
+        ``download`` returns a local folder holding its files, under the journal root (``.artifacts/``), each file
+        checked against its SHA-256; a copy already there is reused. Answers None, with a warning, when the version
+        or its files can't be had (offline, an older API); never raises."""
+        try:
+            from . import artifacts as _artifacts
+
+            _version, path = _artifacts.use(self, ref, download_files=download)
+            return path
+        except Exception as exc:  # noqa: BLE001
+            warn_once(f"artifact-use-failed:{ref}", "Kaimei: using artifact %s failed: %s", ref, exc)
+            return None
+
+    def _http_client(self) -> Any:
+        """The HTTP client of this run's API, for reads made now (``use_artifact``); None offline or without a key."""
+        if self._client is None or self.sync == "offline" or self._no_key:
+            return None
+        return self._client._transport._client
+
     def checkpoint(
         self,
         model: Any = None,
@@ -946,6 +1051,7 @@ class Run(Listener):
         every: Union[str, int] = "epoch",
         send_inputs: bool = False,
         *,
+        upload_inputs: bool = False,
         name: Optional[str] = None,
         task: Optional[str] = None,
         classes: Optional[Sequence[Any]] = None,
@@ -955,7 +1061,11 @@ class Run(Listener):
         """Track these examples across training: their predictions are computed here at every evaluation
         (``every``: ``"epoch"``, ``"eval"``, ``"checkpoint"``, or a number of steps) and sent to Kaimei, for data
         maps and per-example learning curves. Kaimei gets the example ids (``ids``, else their positions), the
-        labels and a fingerprint; the inputs stay here unless ``send_inputs=True``.
+        labels and a fingerprint; the inputs stay here unless ``send_inputs=True`` or ``upload_inputs=True``.
+        ``upload_inputs=True`` uploads them once (an ``.npz`` of at most 16 MB; larger is skipped with a warning) and
+        links them to the set, so Kaimei can explain the examples with each checkpoint recorded with
+        ``upload="structure"``: the Checkpoints tab's filmstrip and reliance. Name a dict's keys after the model's
+        inputs.
 
         ``examples`` is what the model takes (an array, tensor, DataFrame, or a dict of tensors for a model called
         with keywords). Framework adapters evaluate at their epochs and evaluations; a plain loop evaluates when
@@ -969,12 +1079,15 @@ class Run(Listener):
             ids,
             every=every,
             send_inputs=send_inputs,
+            upload_inputs=upload_inputs,
             name=name,
             task=task,
             classes=classes,
             model=model,
             batch_size=batch_size,
         )
+        if upload_inputs:
+            self._probe_inputs(probe, examples)
         with self._lock:
             self._probes.append(probe)
         if model is not None:
@@ -984,6 +1097,37 @@ class Run(Listener):
         if send_inputs:
             self._append(("m", f"probes/{probe.name}/inputs", self._step, now_ms(), ProbeInputs(examples)))
         return probe
+
+    def _probe_inputs(self, probe: Probe, examples: Any) -> None:
+        """Write the probe set's inputs into the journal as an ``.npz``, to be uploaded with the set. Over 16 MB, or
+        inputs that can't be written, it says so once and the set goes without them. Never raises."""
+        try:
+            from .probes import inputs_npz
+
+            content = inputs_npz(examples)
+        except Exception as exc:  # noqa: BLE001
+            warn_once(f"probe-inputs:{probe.ref}", "Kaimei: probe set %s's inputs couldn't be written for upload (%s); the checkpoint filmstrip won't have them.", probe.name, exc)
+            return
+        if len(content) > MAX_FILE_BYTES:
+            warn_once(
+                f"probe-inputs-size:{probe.ref}",
+                "Kaimei: probe set %s's inputs are %.1f MB, over the %d MB a run file holds; they are not uploaded and the "
+                "checkpoint filmstrip won't have them. Probe fewer examples.",
+                probe.name,
+                len(content) / (1024 * 1024),
+                MAX_FILE_BYTES // (1024 * 1024),
+            )
+            return
+        try:
+            folder = self.dir / FILES_DIR
+            folder.mkdir(exist_ok=True)
+            name = f"{probe.ref}.inputs.npz"
+            (folder / name).write_bytes(content)
+        except Exception as exc:  # noqa: BLE001 - a journal that can't be written to never stops training
+            warn_once(f"probe-inputs:{probe.ref}", "Kaimei: probe set %s's inputs couldn't be kept in the journal (%s).", probe.name, exc)
+            return
+        probe.inputs_file = f"{FILES_DIR}/{name}"
+        probe.inputs_sha256 = hashlib.sha256(content).hexdigest()
 
     def evaluate_probes(self, model: Any = None, step: Optional[int] = None) -> int:
         """Evaluate every probe set with ``model`` (default: the probe's own, or the last watched or checkpointed
@@ -1049,6 +1193,21 @@ class Run(Listener):
 
     def _on_created(self, run: Mapping[str, Any]) -> None:
         self._server_name = run.get("name") or self._server_name
+        if self.sweep_id:
+            found = run.get("sweep")
+            if isinstance(found, Mapping):
+                self.sweep_trial = found.get("trial")
+            elif "sweep" not in run:
+                warn_once(
+                    "sweep-old-api",
+                    "Kaimei: this Kaimei API has no sweeps yet, so run %s is recorded without its sweep %s.",
+                    self.id,
+                    self.sweep_id,
+                )
+        # The project's health settings (an older API sends none), so the client's own checks judge as the API does.
+        health = getattr(self, "_health", None)
+        if health is not None:
+            health.configure(run.get("health"))
 
     def _on_answer(self, stop_requested: bool, findings: List[Dict[str, Any]]) -> None:
         if stop_requested:
@@ -1186,6 +1345,10 @@ class Run(Listener):
                     last[item[1]] = (int(item[2]), float(item[4]))
             elif tag in ("k", "P", "R"):
                 self._pack_understanding(item, actions, lists["events"])
+            elif tag == "A":
+                actions.append(json_record(T_ARTIFACT, json_safe(item[1])))
+            elif tag == "U":
+                actions.append(json_record(T_ARTIFACT_USE, json_safe(item[1])))
             elif tag == "a":
                 try:
                     quantiles, hist = distribution(item[4])
@@ -1254,13 +1417,13 @@ class Run(Listener):
                 events.append({"kind": "checkpoint", "step": header["step"], "time": header["time"], "payload": payload})
             elif tag == "P":
                 probe = item[1]
-                actions.append(json_record(T_PROBE_SET, json_safe({"ref": probe.ref, **probe.body()})))
+                actions.append(json_record(T_PROBE_SET, json_safe(probe.record())))
             else:
                 probe, info, raw = item[1], item[2], item[3]
                 predictions, losses = probe.results(raw)
                 if not probe.registered:
                     probe.registered = True
-                    actions.append(json_record(T_PROBE_SET, json_safe({"ref": probe.ref, **probe.body()})))
+                    actions.append(json_record(T_PROBE_SET, json_safe(probe.record())))
                 body = {"probe": probe.ref, **info, "predictions": predictions, "losses": losses}
                 actions.append(json_record(T_PROBE_RESULTS, json_safe(body)))
         except Exception as exc:  # noqa: BLE001 - one bad evaluation never costs the rest of the flush
@@ -1315,8 +1478,9 @@ class Run(Listener):
         except Exception as exc:  # noqa: BLE001
             warn_once(f"media:{key}", "Kaimei: couldn't encode %s at step %s: %s", key, step, exc)
             return None
-        if len(content) > MAX_FILE_BYTES:
-            warn_once(f"media-size:{key}", "Kaimei: %s at step %s is over 16 MB; skipped.", key, step)
+        # Over 16 MB it waits in the journal for object storage (the uploader keeps it there if the API has none).
+        if len(content) > MAX_OBJECT_BYTES:
+            warn_once(f"media-size:{key}", "Kaimei: %s at step %s is over 5 GB; skipped.", key, step)
             return None
         folder = self.dir / FILES_DIR
         folder.mkdir(exist_ok=True)
@@ -1339,6 +1503,8 @@ class Run(Listener):
         caption = getattr(media, "caption", None)
         if caption:
             info["caption"] = str(caption)
+        if getattr(media, "upload", "auto") == "object":
+            info["upload"] = "object"
         return json_record(T_FILE, info)
 
     def _touch_locks(self) -> None:
@@ -1761,11 +1927,22 @@ def init(project: Optional[str] = None, **kwargs: Any) -> Run:
     """Start a training run and make it the current one. A run still open from an earlier ``init`` is finished
     first (its upload goes on in the background). See :class:`kaimei.train.Run` for every parameter; the common
     ones are ``project``, ``name``, ``config``, ``sync`` (``"live"``, ``"after"`` or ``"offline"``), ``detail``,
-    ``group``, ``tags``, ``dir`` and ``id``/``resume``."""
+    ``group``, ``tags``, ``dir``, ``id``/``resume`` and ``sweep`` (a sweep's id: the run is one of its trials).
+
+    Inside ``kaimei.sweep_agent``'s function, the run is the agent's trial: ``config`` holds the trial's values (over any
+    given) and ``sweep`` is set."""
     previous = _current
     if previous is not None and not previous.finished and getattr(_local, "run", None) is None:
         previous.finish(wait=False)
-    return Run(project, **kwargs)
+    from . import sweeps
+
+    trial = sweeps.take_pending()
+    if trial is None:
+        return Run(project, **kwargs)
+    kwargs["config"] = {**_plain(kwargs.get("config")), **trial.params}
+    kwargs.setdefault("sweep", trial.sweep_id)
+    trial.run = Run(project if project is not None else trial.project, **kwargs)
+    return trial.run
 
 
 def log(data: Mapping[str, Any], step: Optional[int] = None, epoch: Optional[Any] = None, commit: bool = True) -> None:

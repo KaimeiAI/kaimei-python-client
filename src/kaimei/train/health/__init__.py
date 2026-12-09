@@ -58,6 +58,8 @@ class Health:
     def __init__(self, detectors: Optional[Sequence[str]] = None, meta: Optional[Dict[str, Any]] = None) -> None:
         self.detectors = tuple(detectors) if detectors is not None else MIRRORED
         self.sensitivity = "normal"
+        #: Each detector's own sensitivity, where the project sets one.
+        self.overrides: Dict[str, str] = {}
         self.meta = dict(meta or {})
         self.series: Dict[str, Tuple["array[int]", "array[float]"]] = {}
         #: The recent captures of ``layers/nonfinite``: column names, steps, rows (aligned to the names).
@@ -68,6 +70,19 @@ class Health:
         self.due = 0.0
         self.failures = 0
         self.evaluations = 0
+
+    def configure(self, settings: Any) -> None:
+        """Take the project's health settings, as ``POST /v1/runs`` answers them (``health``: ``sensitivity`` and
+        ``detectors``, each detector's own). Unknown levels and detectors are ignored."""
+        if not isinstance(settings, Mapping):
+            return
+        levels = tuple(_detectors.SENSITIVITIES)
+        sensitivity = settings.get("sensitivity")
+        if sensitivity in levels:
+            self.sensitivity = str(sensitivity)
+        own = settings.get("detectors")
+        if isinstance(own, Mapping):
+            self.overrides = {str(name): str(level) for name, level in own.items() if name in _detectors.DETECTORS and level in levels}
 
     def _keep(self, scalars: Scalars) -> None:
         for key, (steps, _times, values) in scalars.items():
@@ -137,7 +152,7 @@ class Health:
                 },
                 matrices=self._matrices(),
             )
-            report = _detectors.evaluate(data, self.sensitivity, detectors=self.detectors, overrides=None)
+            report = _detectors.evaluate(data, self.sensitivity, detectors=self.detectors, overrides=self.overrides)
         except Exception:  # noqa: BLE001
             self.failures += 1
             return []

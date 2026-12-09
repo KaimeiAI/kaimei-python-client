@@ -78,6 +78,10 @@ def autolog(
             for name in names:
                 _wanted.discard(name)
                 _disable(name)
+            if not _wanted:
+                # With every framework unhooked, the options autolog was given go too: a later autolog() or Optuna
+                # trial starts from none (an earlier sync="offline" kept trials from ever uploading).
+                DEFAULTS.clear()
             return
         options = dict(project=project, sync=sync, dir=dir, client=client, **run_options)
         DEFAULTS.update({key: value for key, value in options.items() if value is not None})

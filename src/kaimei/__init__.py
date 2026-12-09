@@ -41,13 +41,13 @@ from .structure import Extraction, StructureError, estimator_to_spec, extract_st
 if TYPE_CHECKING:
     from typing import Optional
 
-    from .train import Image, Run, Table, Text, autolog, finish, init, log
+    from .train import Image, Run, Table, Text, autolog, finish, init, log, sweep, sweep_agent
 
     #: The current training run (``kaimei.init`` makes one), or None.
     run: Optional[Run]
 
 #: Training monitoring (``kaimei.init``, ``kaimei.log``, …) loads on first use, so ``import kaimei`` stays light.
-_TRAINING = ("init", "log", "finish", "autolog", "Run", "Image", "Text", "Table")
+_TRAINING = ("init", "log", "finish", "autolog", "sweep", "sweep_agent", "Run", "Image", "Text", "Table")
 
 
 def __getattr__(name: str) -> Any:
@@ -72,6 +72,8 @@ __all__ = [
     "log",
     "finish",
     "autolog",
+    "sweep",
+    "sweep_agent",
     "Run",
     "Image",
     "Text",

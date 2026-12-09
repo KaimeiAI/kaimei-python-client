@@ -3,7 +3,8 @@
 * **TensorFlow SavedModel** (a directory holding ``saved_model.pb``) and **TensorFlow Lite** (a ``.tflite``
   file): ``tf2onnx`` writes them down as ONNX, and TensorFlow itself runs them for the check.
 * **JAX**: a function, a jitted function or a Flax NNX module (a plain Python function needs
-  ``framework="jax"``), with ``sample=``. ``jax2onnx`` writes it down, and JAX runs it for the check.
+  ``framework="jax"``), with ``sample=`` (or ``input_shape=``, or ``feature_names`` for a table, for an all-zero
+  example). ``jax2onnx`` writes it down, and JAX runs it for the check.
 * **GGUF** (a ``.gguf`` file, llama.cpp's format): Hugging Face ``transformers`` opens it as a PyTorch model,
   with the tokenizer the file holds, and it is then read as any PyTorch model is. A model too large for the
   API to run is better registered with ``weights="summary"`` and run by its agent.
@@ -27,6 +28,8 @@ OPSET = 17
 GGUF_DEFAULT_TOKENS = 32
 #: The packages a JAX model's class comes from, by their top-level name: ``jaxon_models`` is not one of them.
 JAX_PACKAGES = ("jax", "jaxlib", "flax")
+#: Why a JAX model was not converted, when its converter is missing (jax2onnx brings onnx with it).
+JAX2ONNX_MISSING = "a JAX model is converted by jax2onnx, which is not installed (pip install jax2onnx)"
 
 
 def _has(package: str) -> bool:
@@ -236,6 +239,7 @@ def jax_through_onnx(
     numpy: Any,
     *,
     sample: Any = None,
+    input_shape: Any = None,
     feature_names: Optional[Sequence[str]] = None,
     task: Optional[str] = None,
     inputs: Optional[Mapping[str, Any]] = None,
@@ -250,14 +254,19 @@ def jax_through_onnx(
     keep: Optional[Dict[str, Any]] = None,
     **_unused: Any,
 ) -> Optional[Dict[str, Any]]:
-    """A JAX function or Flax NNX module, written down by ``jax2onnx`` and checked against JAX itself."""
+    """A JAX function or Flax NNX module, written down by ``jax2onnx`` and checked against JAX itself.
+
+    Without ``sample``, an all-zero example stands in: of ``input_shape`` (one example's shape, without the batch
+    axis; a dict of them by input for several), or one row of ``feature_names``.
+    """
     if not (_has("jax") and _has("jax2onnx")):
-        why.append("a JAX model needs jax and jax2onnx (pip install jax2onnx)")
+        why.append(JAX2ONNX_MISSING)
         return None
-    given = _samples(sample)
+    given = _samples(sample if sample is not None else _zeros_sample(input_shape, feature_names, numpy))
     if not given:
         raise StructureError(
-            "A JAX model is converted for the shapes of an example input: pass sample=... (what you would call it with).",
+            "A JAX model is converted for the shapes of an example input: pass sample=... (what you would call it "
+            "with), or input_shape= (one example's shape, without the batch axis), or feature_names for a table.",
             code="invalid_structure",
             param="sample",
         )
@@ -265,57 +274,85 @@ def jax_through_onnx(
     import jax2onnx
 
     from .graphs import _importer, _prediction_output, _read_onnx
+    from .nnx_reader import as_it_predicts
 
     names = _parameter_names(function, len(given))
     # The model is read and checked one row at a time, so it is converted for one row: a sample of eight rows would
     # otherwise fix its inputs at eight, and the reading would be fed one.
     given = [_one_row(value) for value in given]
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            proto = jax2onnx.to_onnx(
-                function,
-                [jax.ShapeDtypeStruct(value.shape, value.dtype) for value in given],
-                opset=OPSET,
-                input_names=names,
-                model_name=str(name or "jax_model"),
-            )
-    except Exception as exc:  # noqa: BLE001 - jax2onnx raises its own errors
-        why.append(f"jax2onnx could not convert it ({type(exc).__name__}: {str(exc)[:200]})")
-        return None
-    if keep is not None:
-        keep["onnx"] = bytes(proto.SerializeToString())
-    tools = _importer()
-    order = [str(info.name) for info in tools._input_infos(proto)]
-    wanted, _tensor = _prediction_output(proto, output, task)
-    position = _pick([str(info.name) for info in proto.graph.output], wanted)
+    # An NNX module runs as it predicts while it is converted and checked, and is put back as it was after.
+    with as_it_predicts(function):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                proto = jax2onnx.to_onnx(
+                    function,
+                    [jax.ShapeDtypeStruct(value.shape, value.dtype) for value in given],
+                    opset=OPSET,
+                    input_names=names,
+                    model_name=str(name or "jax_model"),
+                )
+        except Exception as exc:  # noqa: BLE001 - jax2onnx raises its own errors
+            why.append(f"jax2onnx could not convert it ({type(exc).__name__}: {str(exc)[:200]})")
+            return None
+        if keep is not None:
+            keep["onnx"] = bytes(proto.SerializeToString())
+        tools = _importer()
+        order = [str(info.name) for info in tools._input_infos(proto)]
+        wanted, _tensor = _prediction_output(proto, output, task)
+        position = _pick([str(info.name) for info in proto.graph.output], wanted)
 
-    def library(feeds: Mapping[str, Any]) -> Any:
-        arrays = [numpy.asarray(feeds[key]) for key in order]
-        answered = function(*arrays)
-        leaves = jax.tree_util.tree_leaves(answered)
-        return numpy.asarray(leaves[min(position, len(leaves) - 1)])
+        def library(feeds: Mapping[str, Any]) -> Any:
+            arrays = [numpy.asarray(feeds[key]) for key in order]
+            answered = function(*arrays)
+            leaves = jax.tree_util.tree_leaves(answered)
+            return numpy.asarray(leaves[min(position, len(leaves) - 1)])
 
-    spec = _read_onnx(
-        proto,
-        library=library,
-        feature_names=feature_names,
-        task=task,
-        labels=labels,
-        inputs=inputs,
-        input_shapes=None,
-        samples=dict(zip(order, given)),
-        output=wanted,
-        mask_layout=mask_layout,
-        threshold=threshold,
-        name=name,
-        tokenizer=tokenizer,
-        check_rows=check_rows,
-        framework=framework or "jax",
-    )
+        spec = _read_onnx(
+            proto,
+            library=library,
+            feature_names=feature_names,
+            task=task,
+            labels=labels,
+            inputs=inputs,
+            input_shapes=None,
+            samples=dict(zip(order, given)),
+            output=wanted,
+            mask_layout=mask_layout,
+            threshold=threshold,
+            name=name,
+            tokenizer=tokenizer,
+            check_rows=check_rows,
+            framework=framework or "jax",
+        )
     steps = len(spec["graph"].get("nodes") or [])
     spec["summary"] = f"JAX model converted to ONNX and read as a graph of {steps:,} operations. {spec.get('summary') or ''}".strip()
     return spec
+
+
+def _zeros_sample(input_shape: Any, feature_names: Optional[Sequence[str]], numpy: Any) -> Any:
+    """An all-zero example of ``input_shape`` (a dict of shapes for several inputs) or of one row of
+    ``feature_names``, each with a batch axis of one; ``None`` when neither is given."""
+
+    def zeros(dims: Any) -> Any:
+        try:
+            shape = [int(dim) for dim in dims]
+        except (TypeError, ValueError) as exc:
+            raise StructureError(
+                "input_shape is one example's shape, without the batch axis: a list of whole numbers (a dict of them "
+                "by input for a model with several).",
+                code="invalid_structure",
+                param="input_shape",
+            ) from exc
+        return numpy.zeros([1, *shape], dtype=numpy.float32)
+
+    if input_shape is not None:
+        if isinstance(input_shape, Mapping):
+            return {str(key): zeros(dims) for key, dims in input_shape.items()}
+        return zeros(input_shape)
+    if feature_names:
+        return numpy.zeros((1, len(list(feature_names))), dtype=numpy.float32)
+    return None
 
 
 def _parameter_names(function: Any, count: int) -> List[str]:

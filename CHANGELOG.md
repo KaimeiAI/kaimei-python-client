@@ -3,7 +3,7 @@
 ## 0.26.0 — 2026-12-09
 
 For Kaimei API 1.19.0, which dates its versions. The client asks for the version it is written for, `2026-12-09`, with
-every request; an older API ignores that, and every call works against it as with 0.24.1.
+every request; an older API ignores that, and every call works against it as with 0.25.0.
 
 ### Added
 
@@ -43,6 +43,100 @@ every request; an older API ignores that, and every call works against it as wit
   before. Uploading a model's reference data in pieces appends this way.
 - An error's `request_id` is read from its body (`error.request_id`, API 1.19.0) when the `X-Request-Id` header is
   missing, as when a proxy drops it.
+
+## 0.25.0 — 2026-12-08
+
+For Kaimei API 1.18.0: sweeps, versioned artifacts, large files in object storage and checkpoint filmstrips, and
+fixes from the training showcase. Against an older API every call works as it did; the new features say once that
+the API lacks them and do nothing.
+
+### Added
+
+- **Sweeps.** `kaimei.sweep(config, project=)` makes a hyperparameter sweep from W&B's sweep configuration (`grid`,
+  `random` or `bayes`) and returns its id; `kaimei.sweep_agent(sweep_id, function, count=)` runs `function` for each trial,
+  whose `kaimei.init()` makes the trial's run with the trial's values in its config, linked to the sweep. A trial
+  that raises is finished `failed` and the agent goes on. `kaimei.init(sweep=id)` links a run of your own;
+  `client.sweeps` has `create`, `list`, `retrieve`, `next` and `stop`. `kaimei.compat.wandb.sweep` and `agent` map
+  to these (`run.sweep_id` too), and the Optuna adapter links a study's trials with `sweep=`. Needs an API with
+  `/v1/sweeps`; an older one makes `kaimei.sweep` return None with one warning, and a run's sweep is left out (also
+  when the sweep isn't in the workspace), never its run.
+- **Versioned artifacts.** `run.log_artifact(path_or_dir, name, type="dataset", aliases=(), metadata=None)` logs a
+  file or folder as a new version of an artifact: the files are copied into the journal (`artifacts/<sha256>`) while
+  they are hashed, a block at a time, and an `artifact` journal record is sent in the background like any other:
+  the manifest (`POST /v1/artifacts`), then only the files Kaimei lacks (up to 16 MB to the API, larger ones through
+  an object-storage upload URL), then the commit, carrying on from `upload.json` after a crash or with
+  `kaimei sync`. `run.use_artifact("name[:vN|:alias]", download=True)` resolves the version, records the use, and
+  downloads it into `<journal root>/.artifacts/<artifact id>/v<N>/`, checking each file's SHA-256 as it streams; a
+  copy already there is reused. A manifest naming a path that could land outside that folder (`..`, an absolute
+  path, a drive such as `D:evil.bat`, a backslash) gets `None` and a warning, and nothing of it is written. An API
+  without the routes (`404`), without object storage for a large file (`501`),
+  a quota or an unknown artifact is said once and nothing raises into training (`use_artifact` answers `None`).
+  `kaimei.compat.wandb` maps `wandb.Artifact` (`add_file`, `add_dir`, `add_reference`), `run.log_artifact(artifact,
+  aliases=)`, `run.use_artifact("name:alias")`, `artifact.download(root=)` and `artifact.file()` onto these; they
+  used to warn and do nothing. Needs API 1.18.0 or later.
+- **Run files over 16 MB, up to 5 GB, go to the API's object storage.** A file logged with a run (an image, a
+  table, or `kaimei.train.RawFile`, now exported there) that is over 16 MB, or made with
+  `RawFile(..., upload="object")`, asks the API for an upload URL (`POST /v1/runs/{id}/files/uploads`), PUTs the
+  bytes there straight from the journal on disk, without the API key, and completes it
+  (`POST /v1/runs/{id}/files/{file}/complete`). Where it got to is kept in `upload.json`, so a retry or
+  `kaimei sync` after a crash carries on with the same file; a refused or expired URL is asked for again, and a file
+  refused four times stays in the journal with one warning. An API without object storage (`501`, or `404` from one
+  before the routes) is said once, and files go as before: up to 16 MB, larger ones staying in the journal. Files
+  over 16 MB used to be skipped when logged; they are now kept in the journal (up to 5 GB) for this. Ending a run
+  never waits on a PUT in progress: `run.finish(wait=False)` (and `kaimei.init()` finishing a run still open) leaves
+  it to the background thread, and `finish(timeout=)` stops it between two chunks when the timeout passes, to be
+  sent again by `kaimei sync`.
+- **`run.probe(..., upload_inputs=True)`** uploads the probe set's inputs once, as an `.npz` run file (a dict's
+  arrays or a DataFrame's columns by name, anything else as `x`; tensors on the host, text as text), and links it to
+  the set (`PUT /v1/probe-sets/{id}/inputs`), for the API's checkpoint filmstrip and reliance
+  (`GET /v1/runs/{id}/filmstrip`, `/reliance`) over checkpoints recorded with `upload="structure"`. Over 16 MB it is
+  skipped with one warning; the same inputs already linked to the set are not uploaded again. Against an API without
+  the route (its probe sets answer no `inputs`), nothing is uploaded and it says so once. Never raises into training.
+- **Flax NNX modules have a structure of their own.** `run.checkpoint(model)` on an `nnx.Module` recorded no
+  structure, because Kaimei's own readers had nothing for Flax. They now read its `nnx.Linear`, `nnx.Conv` (2-D),
+  `nnx.LayerNorm`, `nnx.BatchNorm`, `nnx.Embed` and `nnx.Dropout` layers in the order the module set them, with their
+  weights (or their shapes and statistics, as a checkpoint sends them); any other Flax module is drawn as one step
+  with its parameters, and your own modules are walked into. NNX calls its activations as functions, which the
+  module does not hold, so this reading is always drawn, never run (`approximate`). A convolutional module needs
+  `input_shape=(height, width, channels)`.
+- **`input_shape` and `feature_names` give a JAX model an example to be converted for.** Without `sample=`, a JAX
+  function or NNX module is converted by `jax2onnx` for an all-zero example of `input_shape` (one example's shape,
+  without the batch axis), or one row of `feature_names`. So `run.checkpoint(model, upload="structure",
+  structure={"input_shape": [8]})` uploads a structure Kaimei runs, checked against JAX.
+
+### Fixed
+
+- **`kaimei.autolog(disable=True)` kept the options autolog was given.** With every framework unhooked, a later
+  `autolog()` or Optuna trial still used them: an earlier `sync="offline"` kept trials from ever uploading. Unhooking
+  every framework now forgets them.
+- **Converting an NNX module changed it.** Its conversion was checked against it in the mode it was in: mid-training,
+  the check moved its BatchNorm statistics and drew from its Dropout's random numbers, and a model with either was
+  drawn, not run, because the check's answers were training ones. It is now converted and checked as it predicts,
+  and every flag and variable is put back after.
+- **The reason a JAX model was not converted names jax2onnx** (`pip install jax2onnx`), also when onnx is missing
+  too: it said only `pip install onnx`.
+- **A second run in the same process stayed at step 0.** `kaimei.autolog()` numbered PyTorch optimizers once per
+  process, so while the first run's optimizer was alive (a notebook kernel, a script with two runs) the second run's
+  optimizer counted as its second one: its steps never moved, every point and data-map evaluation was stamped step 0,
+  and its losses went to `train/loss/opt1` and `opt/lr/opt1`. Each run now numbers its own optimizers.
+- **ReLU layers dead from the start went unreported.** The `dead_units` check fired only when a layer's share of zero
+  outputs rose during training, so a layer dead from its first capture (biases initialised far negative, say) never
+  counted. It now does, and says the units never came alive. (The detectors are a copy of the API's; it changes too.)
+- **The client's own health checks ignored the project's settings.** The five checks that can stop a run with no
+  network judged at `normal` sensitivity whatever the project said. They now take the sensitivity, and each
+  detector's own, that Kaimei answers with when the run is created.
+- **An import into one Kaimei server made importing into another skip the runs.** `kaimei import` remembered what it
+  had uploaded in one state file for every server, so a trial import into a test server made the real import report
+  "already imported". A server other than Kaimei's own now keeps a state file of its own; production's is unchanged.
+- **A random-plane landscape around a parameter vector was flat.** Filter normalisation leaves one-dimensional tensors
+  (biases) still, as is usual, so a model that is only vectors, such as a SciPy fit's parameters, got two zero
+  directions and a plane of one repeated value. Such a model now moves each number in proportion to its own size,
+  and its plane spans ±10% unless `ranges=` says otherwise. Networks are unchanged.
+- **Kaimei refused the structure of a PyTorch network on flat vectors.** With no feature names, the module reader
+  gave the network one input, so a checkpoint of `nn.Sequential(nn.Linear(784, 256), ...)` was refused ("Weight
+  shape (256, 784) does not accept 1 inputs"). The inputs now come from a one-dimensional `input_shape`, or from the
+  first `Linear` layer when nothing before it but flattening, dropout or an identity changes the width. A network
+  given a `sample` is still read from the sample, as before, so its labels and output still decide its task.
 
 ## 0.24.1 — 2026-12-07
 
@@ -811,7 +905,7 @@ API 1.1.0 or 1.2.0, with these differences:
   `variations`, and `draw=[...]` names tensor or sequence features to draw from the seed although they have a
   baseline. `models.activations(channel_start=...)` sends the maps from that channel on, in their own order,
   `channels` at a time: how every head of an attention layer is read. Each is sent only when given.
-- **Agents.** `kaimei.agent` runs a model where it lives: `serve(client, model, predict=...)` connects out to the
+- **Agents.** `kaimei.sweep_agent` runs a model where it lives: `serve(client, model, predict=...)` connects out to the
   API, waits for work and answers it. `predict_with(estimator)` makes the function for a scikit-learn-style
   estimator or a `torch.nn.Module`. With `module=` (PyTorch, forward hooks) or `onnx=` (the model's ONNX file,
   run with ONNX Runtime; `providers=` picks a GPU) the agent also answers trace and activations requests for a

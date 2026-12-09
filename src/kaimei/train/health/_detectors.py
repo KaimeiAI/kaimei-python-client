@@ -2240,7 +2240,9 @@ def _dead_units(ctx: _Context) -> Optional[List[Finding]]:
         if value is None or not math.isfinite(value) or value <= share:
             return False
         earlier = [v for v in values[:index] if v is not None and math.isfinite(v)]
-        return bool(earlier) and value >= min(earlier) + 0.02 and value >= earlier[-1] - 0.005
+        if all(v > share for v in earlier):
+            return True  # dead since the first capture (a bad initialisation), not only units that die later
+        return value >= min(earlier) + 0.02 and value >= earlier[-1] - 0.005
 
     def hold(_column: int, values: List[Optional[float]], index: int) -> bool:
         value = values[index]
@@ -2248,10 +2250,12 @@ def _dead_units(ctx: _Context) -> Optional[List[Finding]]:
 
     def describe(layer: str, values: List[Optional[float]], index: int, first: int) -> Tuple[str, str, Dict[str, Any]]:
         earliest = next((v for v in values if v is not None), None)
-        summary = (
-            f"{_pct(values[index] or 0.0)} of {layer}'s outputs are exactly zero at step "
-            f"{_steps(matrix.step[rows[index]])}, up from {_pct(earliest or 0.0)}."
-        )
+        step = _steps(matrix.step[rows[index]])
+        at = f"{_pct(values[index] or 0.0)} of {layer}'s outputs are exactly zero at step {step}"
+        if earliest is not None and earliest > share:
+            summary = f"{at}, and {_pct(earliest)} were at the first check: these units never came alive."
+        else:
+            summary = f"{at}, up from {_pct(earliest or 0.0)}."
         return (
             f"Most units of {layer} are dead",
             summary,

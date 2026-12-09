@@ -21,19 +21,23 @@ training and catches up; ``kaimei sync`` uploads offline runs and anything left 
 """
 
 from .adapters import autolog
-from .media import Image, Table, Text
+from .media import Image, RawFile, Table, Text
 from .run import Config, Run, Summary, current_run, finish, init, log
+from .sweeps import sweep, sweep_agent
 
 __all__ = [
     "Config",
     "Image",
+    "RawFile",
     "Run",
     "Summary",
     "Table",
     "Text",
+    "sweep_agent",
     "autolog",
     "current_run",
     "finish",
     "init",
     "log",
+    "sweep",
 ]

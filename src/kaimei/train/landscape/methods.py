@@ -28,6 +28,8 @@ from .data import EvalSet
 from .models import Model, Vector
 
 STEP_MULTIPLES = (0.0, 0.25, 0.5, 1.0, 2.0, 4.0)
+#: A random plane's reach for a model that is only vectors (each number moves by up to this share of itself).
+VECTOR_REACH = 0.1
 #: Points along a line, from α = 0 to 1.
 LINE_POINTS = 51
 #: Lanczos keeps its whole basis (full reorthogonalisation) while it takes at most this many bytes.
@@ -71,6 +73,29 @@ def _norm(x: Any) -> float:
     return float(np.linalg.norm(np.asarray(x)))
 
 
+def _per_number(w: Any, d: Any) -> Any:
+    """``d`` with each number scaled to the size of the same number of ``w`` (filter normalisation where every number
+    is a filter), keeping ``d``'s random sizes relative to one another so two directions are never alike. A weight of
+    zero moves by the vector's typical size instead, so no coordinate is left still."""
+    if hasattr(w, "detach"):
+        import torch
+
+        size = w.detach().abs().to(d.dtype)
+        typical = float(size.pow(2).mean().sqrt()) if size.numel() else 0.0
+        size = torch.where(size > 0, size, torch.full_like(size, typical or 1.0))
+        spread = float(d.pow(2).mean().sqrt()) if d.numel() else 0.0
+        return d / (spread or 1.0) * size
+    import numpy as np
+
+    weights = np.abs(np.asarray(w, dtype=np.float64))
+    typical = float(np.sqrt(np.mean(weights**2))) if weights.size else 0.0
+    weights = np.where(weights > 0, weights, typical or 1.0)
+    raw = np.asarray(d, dtype=np.float64)
+    spread = float(np.sqrt(np.mean(raw**2))) if raw.size else 0.0
+    out = raw / (spread or 1.0) * weights
+    return out.reshape(np.shape(d)) if np.ndim(d) else float(out)
+
+
 def random_directions(
     model: Model,
     center: Vector,
@@ -84,6 +109,10 @@ def random_directions(
     weights' norm) or ``"none"``."""
     if normalization not in ("filter", "layer", "none"):
         raise ValueError('normalization is "filter", "layer" or "none".')
+    # Filter normalisation leaves biases and other vectors still, as is usual, since the weight matrices carry the
+    # plane. A model that is only vectors (a SciPy parameter vector, say) has none: each of its numbers is then a filter
+    # of its own, moved in proportion to its size, rather than every direction being zero and the plane flat.
+    vectors_only = not any(_ndim(w) >= 2 for w in center)
     out = []
     for k in range(count):
         direction = model.random(seed + k)
@@ -91,6 +120,8 @@ def random_directions(
         for w, d in zip(center, direction):
             if normalization == "none":
                 normalised.append(d)
+            elif _ndim(w) <= 1 and normalization == "filter" and vectors_only:
+                normalised.append(_per_number(w, d))
             elif _ndim(w) <= 1 and normalization == "filter" and not bias:
                 normalised.append(d * 0)
             elif normalization == "layer" or _ndim(w) <= 1:
@@ -416,7 +447,10 @@ def compute(
     center = model.get()
     if kind == "random-plane":
         d1, d2 = random_directions(model, center, seed=seed, normalization=normalization, bias=bias)
-        (x0, x1), (y0, y1) = ranges or ((-1.0, 1.0), (-1.0, 1.0))
+        # A model that is only vectors moves each number in proportion to itself (random_directions): +-1 would take
+        # every parameter to zero or double it, so its plane spans +-10% unless asked otherwise.
+        reach = VECTOR_REACH if normalization == "filter" and not any(_ndim(w) >= 2 for w in center) else 1.0
+        (x0, x1), (y0, y1) = ranges or ((-reach, reach), (-reach, reach))
         xs, ys = axis(float(x0), float(x1), nx), axis(float(y0), float(y1), ny)
         loss, found = grid(model, center, d1, d2, xs, ys, data, metrics)
         body.update(

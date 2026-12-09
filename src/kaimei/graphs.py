@@ -2004,8 +2004,13 @@ def via_onnx(
     why = reasons if reasons is not None else []
     numpy = _require_numpy()
     labels = label_names(labels)
+    from . import converters, tabular_pipelines, text_pipelines
+
     if not _has("onnx"):
-        why.append("the onnx package is not installed (pip install onnx, or pip install 'kaimei[onnx]')")
+        if converters.is_jax(estimator, framework) and not _has("jax2onnx"):
+            why.append(converters.JAX2ONNX_MISSING)  # it brings onnx with it: the one thing to install
+        else:
+            why.append("the onnx package is not installed (pip install onnx, or pip install 'kaimei[onnx]')")
         return None
     if max_length is not None:
         max_length = _whole_length(max_length)  # a NumPy whole number goes on as Python's own
@@ -2023,8 +2028,6 @@ def via_onnx(
         "name": name,
         "keep": keep,
     }
-    from . import converters, tabular_pipelines, text_pipelines
-
     try:
         kind = converters.model_file_kind(estimator)
         if kind == "gguf":
@@ -2043,7 +2046,7 @@ def via_onnx(
         elif kind is not None:
             spec = converters.tensorflow_file_through_onnx(estimator, kind, why, numpy, sample=sample, **options)
         elif converters.is_jax(estimator, framework):
-            spec = converters.jax_through_onnx(estimator, why, numpy, sample=sample, **options)
+            spec = converters.jax_through_onnx(estimator, why, numpy, sample=sample, input_shape=input_shape, **options)
         elif text_pipelines.text_parts(estimator) is not None:
             spec = text_pipelines.through_graph(estimator, why, numpy, max_length=max_length, **options)
         elif tabular_pipelines.column_parts(estimator) is not None:

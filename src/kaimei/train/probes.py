@@ -1,7 +1,10 @@
 """Probe sets: chosen examples whose predictions are recorded at every evaluation (contract §8).
 
 ``run.probe(examples, labels)`` registers the set with Kaimei: example ids, labels and a fingerprint of the
-inputs. The inputs themselves stay on this machine unless ``send_inputs=True``. At each evaluation (every epoch by
+inputs. The inputs themselves stay on this machine unless ``send_inputs=True`` (a file kept with the run) or
+``upload_inputs=True``: then they are uploaded once, as an ``.npz`` of at most 16 MB, and linked to the set, so Kaimei
+can explain the examples with the checkpoints recorded with their weights (``upload="structure"``): the checkpoint
+filmstrip and reliance of the dashboard's Checkpoints tab. At each evaluation (every epoch by
 default, or each evaluation, checkpoint or ``N`` steps) the model's predictions on the examples are computed here
 and sent as ``POST /v1/runs/{id}/probe-results``, which is what data maps and per-example learning curves are made
 of.
@@ -154,6 +157,7 @@ class Probe:
         *,
         every: Union[str, int] = "epoch",
         send_inputs: bool = False,
+        upload_inputs: bool = False,
         name: Optional[str] = None,
         task: Optional[str] = None,
         classes: Optional[Sequence[Any]] = None,
@@ -182,6 +186,10 @@ class Probe:
         self.size = size
         self.every = every
         self.send_inputs = bool(send_inputs)
+        self.upload_inputs = bool(upload_inputs)
+        #: The journal file of the inputs to upload (``upload_inputs=True``), and its digest.
+        self.inputs_file: Optional[str] = None
+        self.inputs_sha256: Optional[str] = None
         self.classes: Optional[List[Any]] = [json_safe(c) for c in classes] if classes is not None else None
         self.model = model
         self.batch_size = max(1, int(batch_size))
@@ -214,6 +222,14 @@ class Probe:
         if self.run.project is not None:
             body["project"] = self.run.project
         return body
+
+    def record(self) -> Dict[str, Any]:
+        """The journal record of the set: its body, its reference, and the inputs file to upload with it."""
+        found: Dict[str, Any] = {"ref": self.ref, **self.body()}
+        if self.inputs_file:
+            found["inputs"] = self.inputs_file
+            found["inputs_sha256"] = self.inputs_sha256
+        return found
 
     def register(self) -> None:
         """Journal the probe set (on the journal thread once its task is known)."""
@@ -420,6 +436,40 @@ class ProbeInputs(Media):
         return json.dumps(json_safe(value)).encode("utf-8"), ".json", "application/json"
 
 
+def inputs_npz(examples: Any) -> bytes:
+    """The examples as an ``.npz`` Kaimei can read without pickles, one row per example: a dict of arrays or tensors
+    by its keys, a DataFrame by its columns (text as text), anything else as one array ``x``."""
+    import io
+
+    import numpy as np
+
+    def plain(item: Any) -> Any:
+        if _framework(item) == "torch":
+            item = item.detach().to("cpu")
+            if item.is_floating_point():
+                item = item.float()
+            return item.numpy()
+        if hasattr(item, "to_numpy"):
+            item = item.to_numpy()
+        array = np.asarray(item)
+        if array.dtype.kind == "O":
+            array = array.astype(str)
+        if array.dtype.kind not in "biufUS":
+            raise TypeError(f"Kaimei can't upload {array.dtype} inputs")
+        return array
+
+    value = examples
+    if isinstance(value, dict):
+        arrays = {str(key): plain(item) for key, item in value.items()}
+    elif _framework(value) == "pandas" and hasattr(value, "columns"):
+        arrays = {str(column): plain(value[column]) for column in value.columns}
+    else:
+        arrays = {"x": plain(value)}
+    buffer = io.BytesIO()
+    np.savez_compressed(buffer, **arrays)
+    return buffer.getvalue()
+
+
 def json_key(value: Any) -> str:
     if isinstance(value, float) and value.is_integer():
         value = int(value)
@@ -511,4 +561,4 @@ def _first_output(out: Any) -> Any:
     return out
 
 
-__all__ = ["EVERY", "Probe", "TASKS", "fingerprint"]
+__all__ = ["EVERY", "Probe", "TASKS", "fingerprint", "inputs_npz"]
