@@ -10,8 +10,11 @@ advances ``last_seq``.
 
 from __future__ import annotations
 
+import base64
 import gzip
+import hashlib
 import io
+import itertools
 import json
 import math
 import random
@@ -22,13 +25,15 @@ from email.parser import BytesParser
 from email.policy import HTTP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 
 from kaimei import Kaimei
 
 BASE = "https://api.kaimei.test"
+#: Where the fake's object storage (R2) answers presigned PUTs.
+OBJECTS = "https://objects.kaimei.test"
 
 
 class Dropped(Exception):
@@ -49,6 +54,14 @@ def _num(value: Any) -> float:
 
 def _error(status: int, code: str, message: str, **extra: Any) -> Tuple[int, Dict[str, str], Any]:
     return status, {}, {"error": {"type": "invalid_request_error", "code": code, "message": message, **extra}}
+
+
+class _Streaming(httpx.MockTransport):
+    """``MockTransport`` that leaves the request body to the handler, read as a server reads it (a chunk at a time),
+    instead of reading all of it before the handler is called."""
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        return self.handler(request)  # type: ignore[return-value]
 
 
 class FakeKaimei:
@@ -83,16 +96,52 @@ class FakeKaimei:
         self.idempotent: Dict[str, Tuple[int, Dict[str, str], Any]] = {}
         self.no_understanding_routes = False
         self.quota_landscapes: Optional[int] = None
+        # Object storage (contract §3, large files): uploads begun, objects PUT, and how to misbehave.
+        self.object_storage = True
+        #: An API from before the upload routes: they answer 404.
+        self.no_object_routes = False
+        self.uploads: Dict[str, Dict[str, Any]] = {}
+        self.objects: Dict[str, bytes] = {}
+        #: The headers of every PUT to object storage (none may carry the API key).
+        self.object_puts: List[Dict[str, str]] = []
+        #: What the next PUTs answer instead of storing: "403", "500", "drop".
+        self.object_chaos: List[str] = []
+        #: The next completions answering 409 upload_incomplete whatever was PUT.
+        self.incomplete: int = 0
+        #: A slow link to object storage: while this is set and not open, a PUT's body is taken a chunk each 50 ms.
+        self.object_gate: Optional[threading.Event] = None
+        #: PUTs to object storage begun (their body being read).
+        self.puts_begun = 0
+        #: Sweeps (``/v1/sweeps``); with ``no_sweep_routes`` the API is one from before them: 404 there, and a run's
+        #: ``sweep`` is ignored and not in its answer.
+        self.sweeps: Dict[str, Dict[str, Any]] = {}
+        self.no_sweep_routes = False
+        #: Probe sets answer ``inputs`` and take ``PUT /v1/probe-sets/{id}/inputs`` (False: an older API).
+        self.probe_inputs_route = True
+        # Versioned artifacts (contract §14): artifacts by (project, name), versions by id, blobs by SHA-256.
+        self.no_artifact_routes = False
+        self.artifacts: Dict[Tuple[Optional[str], str], Dict[str, Any]] = {}
+        self.artifact_versions: Dict[str, Dict[str, Any]] = {}
+        self.blobs: Dict[str, bytes] = {}
+        #: Blobs that went to object storage (a download of one is a redirect there).
+        self.object_blobs: set = set()
+        self.blob_uploads: Dict[str, Dict[str, Any]] = {}
+        #: Every blob sent through the API (multipart), by SHA-256, and the GETs object storage served.
+        self.blob_posts: List[str] = []
+        self.object_gets: List[Dict[str, str]] = []
+        self.artifact_uses: List[Tuple[str, str]] = []
 
     # --- clients -------------------------------------------------------------------------------------------------
 
     def client(self, **options: Any) -> Kaimei:
         client = Kaimei(api_key="km_test_fake", base_url=BASE, **options)
         headers = dict(client._transport._client.headers)
-        client._transport._client = httpx.Client(base_url=BASE, headers=headers, transport=httpx.MockTransport(self.handle))
+        client._transport._client = httpx.Client(base_url=BASE, headers=headers, transport=_Streaming(self.handle))
         return client
 
     def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host == urlsplit(OBJECTS).hostname:
+            return self._object_put(request)
         url = urlsplit(str(request.url))
         status, headers, body = self.respond(request.method, url.path, url.query, dict(request.headers), request.read())
         if isinstance(body, (bytes, bytearray)):
@@ -153,8 +202,18 @@ class FakeKaimei:
     def _route_once(self, method: str, parts: List[str], query: Dict[str, List[str]], headers: Dict[str, str], content: bytes) -> Tuple[int, Dict[str, str], Any]:
         if self.no_understanding_routes and (parts[:2] in (["v1", "probe-sets"], ["v1", "models"]) or parts[3:4] in (["checkpoints"], ["probe-results"])):
             return _error(404, "not_found", "Not found")
+        if parts[:2] == ["v1", "probe-sets"] and parts[3:4] == ["inputs"]:
+            return self._probe_inputs(method, parts[2], json.loads(content) if content else {})
         if parts[:2] == ["v1", "probe-sets"]:
             return self._probe_sets(method, json.loads(content) if content else {})
+        if parts[:2] == ["v1", "sweeps"]:
+            if self.no_sweep_routes:
+                return _error(404, "not_found", "Not found")
+            return self._sweeps(method, parts[2:], content)
+        if parts[:2] == ["v1", "artifacts"]:
+            if self.no_artifact_routes:
+                return _error(404, "not_found", "no such route")
+            return self._artifact_route(method, [unquote(p) for p in parts[2:]], query, headers, content)
         if parts[:2] == ["v1", "models"]:
             return self._models(method, parts[2:], query, content)
         if parts[:2] != ["v1", "runs"]:
@@ -194,6 +253,13 @@ class FakeKaimei:
         if tail == "stop" and method == "POST":
             run["stop_requested"] = True
             return 200, {}, self._public(run)
+        if tail == "files" and method == "POST" and len(parts) > 4:
+            if self.no_object_routes:
+                return _error(404, "not_found", "no such route")
+            if parts[4:] == ["uploads"]:
+                return self._start_upload(run, json.loads(content))
+            if len(parts) == 6 and parts[5] == "complete":
+                return self._complete_upload(run, parts[4])
         if tail == "files" and method == "POST":
             return self._file(run, headers, content)
         if tail == "landscapes" and method == "POST":
@@ -216,6 +282,15 @@ class FakeKaimei:
             return 200, {}, {"object": "list", "data": rows, "total": len(rows), "limit": 50, "offset": 0, "has_more": False, "next_cursor": None}
         if tail == "probe-results" and method == "POST":
             return self._probe_results(run, json.loads(content))
+        if tail == "artifact-uses" and method == "POST" and not self.no_artifact_routes:
+            body = json.loads(content)
+            found = self._resolve(body.get("version") or body.get("artifact") or "", body.get("project"))
+            if isinstance(found, tuple):
+                return found
+            made = (run["id"], found["id"]) not in self.artifact_uses
+            if made:
+                self.artifact_uses.append((run["id"], found["id"]))
+            return (201 if made else 200), {}, {"object": "artifact_use", "run": run["id"], "version": self._version_public(found)}
         return _error(404, "not_found", "no such route")
 
     # --- phase 6 ------------------------------------------------------------------------------------------------------
@@ -243,7 +318,29 @@ class FakeKaimei:
             "classes": body.get("classes"), "fingerprint": body.get("fingerprint"), "project": body.get("project"),
             "example_ids": ids, "labels": labels, "created_at": "2026-12-05T00:00:00+00:00",
         }
+        if self.probe_inputs_route:
+            self.probe_sets[prb]["inputs"] = None
         return 201, {}, self.probe_sets[prb]
+
+    def _probe_inputs(self, method: str, prb: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
+        if not self.probe_inputs_route:
+            return 404, {}, {"detail": "Not Found"}
+        if method != "PUT":
+            return 405, {}, {"detail": "Method Not Allowed"}
+        found = self.probe_sets.get(prb)
+        run = self.runs.get(str(body.get("run")))
+        if found is None:
+            return _error(404, "probe_set_not_found", "no such probe set")
+        if run is None:
+            return _error(404, "run_not_found", "no such run")
+        files = {f"rfl_{index + 1}": item for index, item in enumerate(run["files"])}
+        item = files.get(str(body.get("file")))
+        if item is None:
+            return _error(404, "file_not_found", "no such file")
+        import hashlib
+
+        found["inputs"] = {"file": body["file"], "run": run["id"], "size": len(item["file"]), "sha256": hashlib.sha256(item["file"]).hexdigest()}
+        return 200, {}, found
 
     def _checkpoint(self, run: Dict[str, Any], body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
         if body.get("upload") not in ("auto", "structure", "results", "none") or not isinstance(body.get("step"), int):
@@ -295,10 +392,79 @@ class FakeKaimei:
             return 200, {}, {"key": rest[2], "bytes": len(content)}
         return _error(404, "not_found", "no such route")
 
+    # --- sweeps -----------------------------------------------------------------------------------------------------
+
+    def _sweeps(self, method: str, rest: List[str], content: bytes) -> Tuple[int, Dict[str, str], Any]:
+        if not rest and method == "POST":
+            body = json.loads(content)
+            if body.get("method") not in ("grid", "random", "bayes") or not isinstance(body.get("parameters", {}), dict):
+                return _error(400, "invalid_sweep", "A sweep's method is grid, random or bayes.", param="method")
+            sweep_id = f"swp_{len(self.sweeps) + 1:08d}"
+            self.sweeps[sweep_id] = {
+                "object": "sweep", "id": sweep_id, "name": body.get("name") or "calm-otter-3",
+                "project": {"slug": body["project"]} if body.get("project") else None, "method": body["method"],
+                "parameters": body.get("parameters") or {}, "metric": body.get("metric"), "run_cap": body.get("run_cap"),
+                "status": "running", "trials": 0, "body": body, "links": [],
+            }
+            return 201, {}, self._sweep_public(self.sweeps[sweep_id])
+        if not rest and method == "GET":
+            rows = [self._sweep_public(s) for s in self.sweeps.values()]
+            return 200, {}, {"object": "list", "data": rows, "total": len(rows), "limit": 50, "offset": 0, "has_more": False, "next_cursor": None}
+        sweep = self.sweeps.get(rest[0]) if rest else None
+        if sweep is None:
+            return _error(404, "sweep_not_found", "No such sweep in this workspace.", param="sweep")
+        if len(rest) == 1 and method == "GET":
+            return 200, {}, {**self._sweep_public(sweep), "runs": [dict(link) for link in sweep["links"]]}
+        if rest[1:] == ["stop"] and method == "POST":
+            sweep["status"] = "stopped" if sweep["status"] == "running" else sweep["status"]
+            return 200, {}, self._sweep_public(sweep)
+        if rest[1:] == ["next"] and method == "POST":
+            if sweep["status"] != "running":
+                return 204, {}, None
+            number = sweep["trials"]
+            names = sorted(sweep["parameters"])
+            specs = [sweep["parameters"][name] for name in names]
+            grid = list(itertools.product(*[s.get("values", [s.get("value")]) for s in specs])) if sweep["method"] == "grid" else []
+            if (sweep["run_cap"] is not None and number >= sweep["run_cap"]) or (sweep["method"] == "grid" and number >= len(grid)):
+                sweep["status"] = "finished"
+                return 204, {}, None
+            rng = random.Random(number)
+            if sweep["method"] == "grid":
+                params = dict(zip(names, grid[number]))
+            else:
+                params = {
+                    name: rng.choice(s["values"]) if "values" in s else s["value"] if "value" in s else rng.uniform(s["min"], s["max"])
+                    for name, s in zip(names, specs)
+                }
+            sweep["links"].append({"trial": number, "params": params, "run": None})
+            sweep["trials"] += 1
+            return 200, {}, {"object": "sweep_trial", "sweep": sweep["id"], "trial": number, "params": params}
+        return _error(404, "not_found", "no such route")
+
+    def _sweep_public(self, sweep: Dict[str, Any]) -> Dict[str, Any]:
+        return {k: v for k, v in sweep.items() if k not in ("body", "links")}
+
+    def _link(self, run: Dict[str, Any], sweep: Dict[str, Any]) -> None:
+        config = run["config"]
+        for link in sweep["links"]:
+            if link["run"] is None and all(config.get(k) == v for k, v in link["params"].items()):
+                link["run"] = run["id"]
+                break
+        else:
+            link = {"trial": sweep["trials"], "params": {k: config.get(k) for k in sweep["parameters"]}, "run": run["id"]}
+            sweep["links"].append(link)
+            sweep["trials"] += 1
+        run["sweep"] = {"id": sweep["id"], "name": sweep["name"], "trial": link["trial"]}
+
     def _create(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
         run_id = body.get("id")
         if not isinstance(run_id, str) or not run_id.startswith("run_"):
             return _error(400, "invalid_request", "bad id", param="id")
+        sweep = None
+        if body.get("sweep") and not self.no_sweep_routes:
+            sweep = self.sweeps.get(body["sweep"])
+            if sweep is None:
+                return _error(404, "sweep_not_found", "No such sweep in this workspace.", param="sweep")
         if run_id in self.taken:
             return _error(409, "run_id_taken", "That run id is taken.")
         if run_id in self.runs:
@@ -342,7 +508,10 @@ class FakeKaimei:
             "patches": [],
             "checkpoints": [],
             "probe_results": [],
+            "sweep": None,
         }
+        if sweep is not None:
+            self._link(self.runs[run_id], sweep)
         return 201, {}, self._public(self.runs[run_id])
 
     def _patch(self, run: Dict[str, Any], body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
@@ -422,6 +591,237 @@ class FakeKaimei:
         run["files"].append(info)
         return 201, {}, {"object": "run_file", "id": f"rfl_{len(run['files'])}", "kind": info.get("kind"), "name": info.get("name")}
 
+    def _start_upload(self, run: Dict[str, Any], body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
+        if not self.object_storage:
+            return _error(501, "object_storage_not_configured", "This Kaimei server has no object storage.")
+        file_id = f"rfl_obj{len(self.uploads) + 1}"
+        key = f"training/org_fake/{run['id']}/{file_id}"
+        checksum = base64.b64encode(bytes.fromhex(body["sha256"])).decode()
+        headers = {"Content-Type": body.get("content_type") or "application/octet-stream", "x-amz-checksum-sha256": checksum}
+        upload = {**body, "id": file_id, "run": run["id"], "object_key": key, "headers": headers, "done": False}
+        self.uploads[file_id] = upload
+        public = {"object": "run_file", "id": file_id, "kind": body.get("kind"), "name": body.get("name"), "size": body["size"], "storage": "object", "status": "pending"}
+        expires = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + 3600))
+        return 201, {}, {"file": public, "upload_url": f"{OBJECTS}/bucket/{key}?X-Amz-Signature=fake", "headers": headers, "expires_at": expires}
+
+    def _complete_upload(self, run: Dict[str, Any], file_id: str) -> Tuple[int, Dict[str, str], Any]:
+        upload = self.uploads.get(file_id)
+        if upload is None or upload["run"] != run["id"]:
+            return _error(404, "file_not_found", f"No file {file_id}.")
+        public = {"object": "run_file", "id": file_id, "kind": upload.get("kind"), "name": upload.get("name"), "size": upload["size"], "storage": "object", "status": "ready"}
+        if upload["done"]:
+            return 200, {}, public
+        data = self.objects.get(upload["object_key"])
+        if self.incomplete > 0 or data is None or len(data) != upload["size"]:
+            self.incomplete = max(0, self.incomplete - 1)
+            return _error(409, "upload_incomplete", "The file has not arrived.")
+        upload["done"] = True
+        run["files"].append({"kind": upload.get("kind"), "key": upload.get("key"), "name": upload.get("name"), "step": upload.get("step"), "file": data, "storage": "object", "id": file_id})
+        return 200, {}, public
+
+    def _object_body(self, request: httpx.Request) -> bytes:
+        with self.lock:
+            self.puts_begun += request.method == "PUT"
+            gate = self.object_gate
+        if request.method != "PUT" or gate is None:
+            return request.read()
+        chunks = []
+        for chunk in request.stream:  # type: ignore[union-attr]
+            chunks.append(chunk)
+            if not gate.is_set():
+                gate.wait(0.05)
+        return b"".join(chunks)
+
+    def _object_put(self, request: httpx.Request) -> httpx.Response:
+        body = self._object_body(request)
+        if request.method == "GET":
+            with self.lock:
+                self.object_gets.append(dict(request.headers))
+            key = request.url.path.split("/", 2)[2]
+            if request.url.params.get("X-Amz-Signature") != "fake" or key not in self.objects:
+                return httpx.Response(403)
+            return httpx.Response(200, content=self.objects[key])
+        with self.lock:
+            self.object_puts.append(dict(request.headers))
+            action = self.object_chaos.pop(0) if self.object_chaos else None
+        if action == "drop":
+            raise httpx.ConnectError("object storage dropped the connection")
+        if action:
+            return httpx.Response(int(action), content=b"<Error><Code>AccessDenied</Code></Error>")
+        if request.method != "PUT" or request.url.params.get("X-Amz-Signature") != "fake":
+            return httpx.Response(403)
+        key = request.url.path.split("/", 2)[2]
+        upload = next((u for u in self.uploads.values() if u["object_key"] == key), None)
+        upload = next((u for u in list(self.uploads.values()) + list(self.blob_uploads.values()) if u["object_key"] == key), None)
+        if upload is None:
+            return httpx.Response(403)
+        for name, value in upload["headers"].items():
+            if request.headers.get(name) != value:
+                return httpx.Response(403, content=b"<Error><Code>SignatureDoesNotMatch</Code></Error>")
+        if base64.b64decode(upload["headers"]["x-amz-checksum-sha256"]) != hashlib.sha256(body).digest():
+            return httpx.Response(400, content=b"<Error><Code>BadDigest</Code></Error>")
+        with self.lock:
+            self.objects[key] = body
+        return httpx.Response(200)
+
+    # --- versioned artifacts (contract §14) ------------------------------------------------------------------------------
+
+    @staticmethod
+    def _digest(manifest: List[Dict[str, Any]]) -> str:
+        rows = [[e["path"], e.get("sha256"), e.get("size"), e.get("ref")] for e in sorted(manifest, key=lambda e: e["path"])]
+        return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
+
+    def _version_public(self, version: Dict[str, Any], manifest: bool = False) -> Dict[str, Any]:
+        artifact = next(a for a in self.artifacts.values() if a["id"] == version["artifact_id"])
+        out = {
+            "object": "artifact_version", "id": version["id"], "status": version["status"],
+            "artifact": {"id": artifact["id"], "name": artifact["name"], "type": artifact["type"], "project": artifact["project"]},
+            "version": version["version"], "label": None if version["version"] is None else f"v{version['version']}",
+            "digest": version["digest"], "aliases": list(version["aliases"]), "metadata": version["metadata"],
+            "run": version["run"], "files": len(version["manifest"]),
+        }
+        if manifest:
+            out["manifest"] = version["manifest"]
+        return out
+
+    def _ready_versions(self, artifact: Dict[str, Any]) -> List[Dict[str, Any]]:
+        return [self.artifact_versions[v] for v in artifact["versions"] if self.artifact_versions[v]["status"] == "ready"]
+
+    def _resolve(self, ref: str, project: Optional[str]) -> Any:
+        if ref.startswith("artv_"):
+            found = self.artifact_versions.get(ref)
+            return found if found and found["status"] == "ready" else _error(404, "artifact_version_not_found", ref)
+        name, _, selector = ref.partition(":")
+        matches = [a for (p, n), a in self.artifacts.items() if n == name and (project is None or p == project)]
+        if not matches:
+            return _error(404, "artifact_not_found", f"No artifact {name}.")
+        ready = sorted(self._ready_versions(matches[0]), key=lambda v: v["version"])
+        chosen = None
+        if not selector or selector == "latest":
+            chosen = ready[-1] if ready else None
+        elif selector[:1] == "v" and selector[1:].isdigit():
+            chosen = next((v for v in ready if v["version"] == int(selector[1:])), None)
+        else:
+            chosen = next((v for v in ready if selector in v["aliases"]), None)
+        return chosen if chosen is not None else _error(404, "artifact_version_not_found", f"No version {selector}.")
+
+    def _number(self, artifact: Dict[str, Any], version: Dict[str, Any]) -> None:
+        asked = [a for a in version["aliases"] if a != "latest"]
+        for other in self._ready_versions(artifact):
+            other["aliases"] = [a for a in other["aliases"] if a != "latest" and a not in asked]
+        version["version"] = artifact["next"]
+        artifact["next"] += 1
+        version["status"] = "ready"
+        version["aliases"] = ["latest", *asked]
+
+    def _artifact_route(self, method: str, rest: List[str], query: Dict[str, List[str]], headers: Dict[str, str], content: bytes) -> Tuple[int, Dict[str, str], Any]:
+        project = (query.get("project") or [None])[0]
+        if not rest and method == "POST":
+            return self._artifact_create(json.loads(content))
+        if rest[:1] == ["blobs"] and method == "POST":
+            if len(rest) == 1:
+                return self._blob_post(headers, content)
+            if rest[1:] == ["uploads"]:
+                return self._blob_upload(json.loads(content))
+            if len(rest) == 3 and rest[2] == "complete":
+                return self._blob_complete(rest[1])
+        if len(rest) == 4 and rest[1] == "versions" and rest[3] == "commit" and method == "POST":
+            version = self.artifact_versions.get(rest[2])
+            if version is None:
+                return _error(404, "artifact_version_not_found", rest[2])
+            artifact = next(a for a in self.artifacts.values() if a["id"] == version["artifact_id"])
+            if version["status"] != "ready":
+                missing = [e["sha256"] for e in version["manifest"] if "ref" not in e and e["sha256"] not in self.blobs]
+                if missing:
+                    return _error(409, "blobs_missing", "files missing", details={"missing": missing, "count": len(missing)})
+                self._number(artifact, version)
+            return 200, {}, self._version_public(version, manifest=True)
+        found = self._resolve(rest[0], project) if rest else _error(404, "not_found", "no such route")
+        if isinstance(found, tuple):
+            return found
+        if len(rest) == 1 and method == "GET":
+            return 200, {}, self._version_public(found, manifest=True)
+        if rest[1:] == ["file"] and method == "GET":
+            path = (query.get("path") or [""])[0]
+            entry = next((e for e in found["manifest"] if e["path"] == path), None)
+            if entry is None or "ref" in entry:
+                return _error(404, "file_not_found", path)
+            sha = entry["sha256"]
+            if sha in self.object_blobs:
+                return 302, {"Location": f"{OBJECTS}/bucket/artifacts/org_fake/{sha}?X-Amz-Signature=fake"}, b""
+            return 200, {"Content-Type": "application/octet-stream"}, self.blobs[sha]
+        return _error(404, "not_found", "no such route")
+
+    def _artifact_create(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
+        name, manifest = body.get("name"), body.get("manifest")
+        if not isinstance(name, str) or not name or not isinstance(manifest, list) or not manifest:
+            return _error(400, "invalid_artifact", "name and manifest", param="name")
+        key = (body.get("project"), name)
+        artifact = self.artifacts.setdefault(key, {"id": f"art_{len(self.artifacts) + 1}", "name": name, "type": body.get("type"), "project": body.get("project"), "versions": [], "next": 0})
+        if artifact["type"] != body.get("type"):
+            return _error(409, "artifact_type_mismatch", "another type", param="type")
+        digest = self._digest(manifest)
+        ready = sorted(self._ready_versions(artifact), key=lambda v: v["version"])
+        aliases = [a for a in body.get("aliases") or [] if a != "latest"]
+        if ready and ready[-1]["digest"] == digest:
+            newest = ready[-1]
+            for other in ready[:-1]:
+                other["aliases"] = [a for a in other["aliases"] if a not in aliases]
+            newest["aliases"] += [a for a in aliases if a not in newest["aliases"]]
+            return 200, {}, self._version_public(newest, manifest=True)
+        version = {
+            "id": f"artv_{len(self.artifact_versions) + 1}", "artifact_id": artifact["id"], "status": "pending", "version": None,
+            "digest": digest, "manifest": manifest, "aliases": aliases, "metadata": body.get("metadata") or {}, "run": body.get("run"),
+        }
+        self.artifact_versions[version["id"]] = version
+        artifact["versions"].append(version["id"])
+        missing = sorted({e["sha256"] for e in manifest if "ref" not in e and e["sha256"] not in self.blobs})
+        if missing:
+            return 202, {}, dict(self._version_public(version), missing=missing, missing_count=len(missing))
+        self._number(artifact, version)
+        return 201, {}, self._version_public(version, manifest=True)
+
+    def _blob_post(self, headers: Dict[str, str], content: bytes) -> Tuple[int, Dict[str, str], Any]:
+        raw = f"Content-Type: {headers.get('content-type')}\r\n\r\n".encode() + content
+        message = BytesParser(policy=HTTP).parsebytes(raw)
+        fields = {part.get_param("name", header="content-disposition"): part.get_payload(decode=True) for part in message.iter_parts()}
+        data = fields.get("file") or b""
+        sha = hashlib.sha256(data).hexdigest()
+        if fields.get("sha256") and fields["sha256"].decode() != sha:
+            return _error(400, "digest_mismatch", "another SHA-256", param="sha256")
+        if len(data) > 16 * 1024 * 1024:
+            return _error(413, "file_too_large", "over 16 MB", param="file")
+        self.blob_posts.append(sha)
+        made = sha not in self.blobs
+        self.blobs[sha] = data
+        return (201 if made else 200), {}, {"object": "artifact_blob", "sha256": sha, "size": len(data), "storage": "db", "status": "ready"}
+
+    def _blob_upload(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
+        if not self.object_storage:
+            return _error(501, "object_storage_not_configured", "This Kaimei server has no object storage.")
+        sha, size = str(body.get("sha256")), int(body.get("size") or 0)
+        public = {"object": "artifact_blob", "sha256": sha, "size": size, "storage": "object"}
+        if sha in self.blobs:
+            return 200, {}, {"blob": dict(public, status="ready"), "upload_url": None, "headers": {}, "expires_at": None}
+        key = f"artifacts/org_fake/{sha}"
+        checksum = base64.b64encode(bytes.fromhex(sha)).decode()
+        headers = {"Content-Type": "application/octet-stream", "x-amz-checksum-sha256": checksum}
+        self.blob_uploads[sha] = {"sha256": sha, "size": size, "object_key": key, "headers": headers}
+        expires = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + 3600))
+        return 201, {}, {"blob": dict(public, status="pending"), "upload_url": f"{OBJECTS}/bucket/{key}?X-Amz-Signature=fake", "headers": headers, "expires_at": expires}
+
+    def _blob_complete(self, sha: str) -> Tuple[int, Dict[str, str], Any]:
+        upload = self.blob_uploads.get(sha)
+        if upload is None:
+            return _error(404, "blob_not_found", sha)
+        data = self.objects.get(upload["object_key"])
+        if self.incomplete > 0 or data is None or len(data) != upload["size"]:
+            self.incomplete = max(0, self.incomplete - 1)
+            return _error(409, "upload_incomplete", "The file has not arrived.")
+        self.blobs[sha] = data
+        self.object_blobs.add(sha)
+        return 200, {}, {"object": "artifact_blob", "sha256": sha, "size": len(data), "storage": "object", "status": "ready"}
+
     def _landscape(self, run: Dict[str, Any], body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
         """Contract §7: kinds, the 8 MB cap and the per-run quota (``quota_landscapes``)."""
         if body.get("kind") not in ("pca-plane", "random-plane", "line", "hessian"):
@@ -457,7 +857,7 @@ class FakeKaimei:
         return buffer.getvalue()
 
     def _public(self, run: Dict[str, Any]) -> Dict[str, Any]:
-        return {
+        found = {
             "object": "run",
             "id": run["id"],
             "name": run["name"],
@@ -475,6 +875,9 @@ class FakeKaimei:
             "project": None,
             "updated_at": "2026-12-05T00:00:00+00:00",
         }
+        if not self.no_sweep_routes:
+            found["sweep"] = run.get("sweep")
+        return found
 
     def forget_from(self, run_id: str, writer: str, seq: int) -> None:
         """Lose this writer's batches from ``seq`` on, as a restored database would."""

@@ -6,6 +6,11 @@ there. ``trial.report(value, step)`` logs ``objective`` (its goal is the study's
 become the config, its value the summary; a pruned trial ends ``stopped``, a failed one ``failed``.
 
 Without autolog, wrap the objective yourself: ``study.optimize(kaimei.train.adapters.optuna.track(objective))``.
+
+To see the study as a Kaimei sweep, make one whose ``parameters`` are empty (Optuna chooses the values) and link the
+trials to it: ``track(objective, sweep=kaimei.sweep({"method": "bayes", "metric": {"name": "value", "goal":
+"minimize"}, "parameters": {}}))``, or ``kaimei.autolog(sweep=...)``. Each trial's values become its config, so the
+sweep lists them with each trial's value.
 """
 
 from __future__ import annotations
@@ -27,7 +32,9 @@ def track(objective: Callable[[Any], Any], **run_options: Any) -> Callable[[Any]
         study = getattr(trial, "study", None)
         parent = current_run()
         # autolog()'s options, but not those a trial's run sets itself (its name, group and job type).
-        shared = ("project", "client", "api_key", "base_url", "dir", "sync", "environment", "code", "console", "detail")
+        shared = (
+            "project", "client", "api_key", "base_url", "dir", "sync", "environment", "code", "console", "detail", "sweep"
+        )
         options: Dict[str, Any] = {key: value for key, value in DEFAULTS.items() if key in shared}
         options.update(run_options)
         options.setdefault("source", "autolog")

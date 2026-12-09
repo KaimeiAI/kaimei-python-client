@@ -30,11 +30,12 @@ from .resources.reason_tables import ReasonTables
 from .resources.retention import Retention
 from .resources.runs import Runs
 from .resources.subjects import Subjects
+from .resources.sweeps import Sweeps
 
 if TYPE_CHECKING:
     from .logger import BackgroundLogger
 
-__version__ = "0.24.1"
+__version__ = "0.25.0"
 
 
 class Kaimei:
@@ -104,6 +105,7 @@ class Kaimei:
         self.organizations = Organizations(self)
         self.invitations = Invitations(self)
         self.runs = Runs(self)
+        self.sweeps = Sweeps(self)
 
     @property
     def base_url(self) -> str:

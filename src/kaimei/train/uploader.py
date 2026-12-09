@@ -15,11 +15,13 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
 import random
 import re
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -27,6 +29,7 @@ import httpx
 
 from ._util import FileLock, Once, atomic_write_json, inside, json_safe, log, read_json, wire_float
 from .journal import (
+    ARTIFACT_RECORDS,
     BARRIERS,
     MANIFEST,
     START,
@@ -46,6 +49,7 @@ from .journal import (
     decode_matrix,
     decode_scalars,
 )
+from .media import MAX_FILE_BYTES
 
 if TYPE_CHECKING:
     from ..client import Kaimei
@@ -60,15 +64,18 @@ HEARTBEAT_SECONDS = 30.0
 MAX_ITEMS = 2000
 GZIP_ABOVE = 16 * 1024
 #: The routes Kaimei reads a gzip body on (any other answers 415 unsupported_encoding): a batch's records, a
-#: landscape, a checkpoint, probe results and a probe set. Bodies over GZIP_ABOVE go there compressed.
-_GZIP_ROUTES = re.compile(r"^/v1/(?:runs/[^/]+/(records|landscapes|checkpoints|probe-results)|(probe-sets))$")
+#: landscape, a checkpoint, probe results, a probe set and an artifact's manifest. Bodies over GZIP_ABOVE go there
+#: compressed.
+_GZIP_ROUTES = re.compile(
+    r"^/v1/(?:runs/[^/]+/(records|landscapes|checkpoints|probe-results)|(probe-sets)|(artifacts))$"
+)
 
 
 def gzip_route(method: str, path: str) -> Optional[str]:
     """The name of the route when Kaimei reads a gzip body there (``records``, ``landscapes``, ``checkpoints``,
-    ``probe-results``, ``probe-sets``), else None."""
+    ``probe-results``, ``probe-sets``, ``artifacts``), else None."""
     match = _GZIP_ROUTES.match(path) if method == "POST" else None
-    return (match.group(1) or match.group(2)) if match else None
+    return (match.group(1) or match.group(2) or match.group(3)) if match else None
 REQUEST_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 #: Waits after a quota refusal: 5 minutes, doubling to 30.
 QUOTA_WAIT = 300.0
@@ -83,6 +90,12 @@ _PARAM_RE = re.compile(r"(scalars|matrices|distributions|events|console|findings
 #: Parts of one batch left out before the batch itself is halved, and series keys a run remembers Kaimei refusing.
 MAX_DROPS = 200
 MAX_REFUSED = 1000
+#: A PUT of a file to object storage: gigabytes may take a while, so the wait is per read or write, not in all.
+OBJECT_TIMEOUT = httpx.Timeout(300.0, connect=10.0)
+#: Refusals of one file by object storage (a PUT refused, or its bytes found missing) before it stays in the journal.
+OBJECT_TRIES = 4
+#: A PUT to object storage is read from disk this much at a time, and can be stopped between two of them.
+PUT_CHUNK = 64 * 1024
 
 
 class _Retry(Exception):
@@ -95,6 +108,15 @@ class _Disable(Exception):
     pass
 
 
+class _More(Exception):
+    """Part of a record went (one file of an artifact): the record is not done, and the next step carries on."""
+
+
+class _Halted(Exception):
+    """A transfer stopped between two chunks: whoever waited for it gave up (``drain``'s timeout passed). How far it
+    got is in ``upload.json``, so a later step, or ``kaimei sync``, sends it again."""
+
+
 def _backoff(failures: int) -> float:
     return min(30.0, 0.5 * (2 ** max(0, failures - 1))) * random.uniform(0.6, 1.0)
 
@@ -102,6 +124,27 @@ def _backoff(failures: int) -> float:
 def _error(data: Any) -> Dict[str, Any]:
     err = data.get("error") if isinstance(data, dict) else None
     return err if isinstance(err, dict) else {}
+
+
+def _expired(when: Any, margin: float = 60.0) -> bool:
+    """An upload URL's ``expires_at`` is past, or under a minute away. One that can't be read never expires here."""
+    if not isinstance(when, str) or not when:
+        return False
+    try:
+        moment = datetime.fromisoformat(when.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) + timedelta(seconds=margin) >= moment
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def build_body(
@@ -293,6 +336,8 @@ class Uploader:
             raise ValueError(f"{self.dir} is not a Kaimei run journal (no manifest.json).")
         self.manifest: Dict[str, Any] = manifest
         self.run_id: str = manifest["run_id"]
+        #: Kaimei answered that the run's sweep isn't there: the run is created without it.
+        self._sweep_refused = False
         self.writer: str = manifest["writer"]
         self.client = client
         self.live = live
@@ -314,10 +359,19 @@ class Uploader:
         #: The run ended: send everything at once, no more heartbeats.
         self.finishing = False
         self.sent_points = 0
+        #: Held for one step, by one thread at a time. Nothing waits on it longer than it was told to: the upload
+        #: thread is let go of without waiting (UploadWorker.remove), and drain waits at most its own timeout.
         self._mutex = threading.RLock()
+        #: A transfer in progress (a PUT to object storage, on any thread) stops at its next chunk once
+        #: ``time.monotonic()`` passes this: set by ``drain(timeout=)``, so a run's finish never waits on one longer.
+        self._halt_at: Optional[float] = None
         #: Routes whose gzip bodies Kaimei refused (an older API): sent plainly from then on, those routes only.
         self._plain: set = set()
         self._said = Once()
+        #: The API has no object storage (501, or no such route): files go as before, up to 16 MB.
+        self._no_object_store = False
+        #: The API has no artifact routes (an older one): artifacts stay in the journal.
+        self._no_artifacts = False
         self._unreachable = False
         self._quota_wait = QUOTA_WAIT
         self._owner_checked = time.monotonic()
@@ -394,9 +448,13 @@ class Uploader:
 
     # --- one step ----------------------------------------------------------------------------------------------------
 
-    def step(self) -> str:
-        """Do the next thing due: create the run, send a batch or an action, or a heartbeat. Never raises."""
-        with self._mutex:
+    def step(self, wait: Optional[float] = None) -> str:
+        """Do the next thing due: create the run, send a batch or an action (one file of an artifact at a time), or
+        a heartbeat. ``wait``: how long to wait for a step another thread is taking (None: until it ends); WAIT when
+        it is still going then. Never raises."""
+        if not (self._mutex.acquire() if wait is None else self._mutex.acquire(timeout=max(0.0, wait))):
+            return WAIT
+        try:
             if self.disabled is not None:
                 return DONE
             now = time.monotonic()
@@ -404,6 +462,11 @@ class Uploader:
                 return WAIT
             try:
                 return self._step(now)
+            except _More:
+                self._contact()
+                return SENT
+            except _Halted:
+                return WAIT
             except _Retry as retry:
                 self.next_try = time.monotonic() + retry.delay
                 return WAIT
@@ -416,6 +479,12 @@ class Uploader:
                 log.debug("Kaimei: upload step failed for run %s", self.run_id, exc_info=True)
                 self.next_try = time.monotonic() + _backoff(self.failures)
                 return WAIT
+        finally:
+            self._mutex.release()
+
+    def _halted(self) -> bool:
+        at = self._halt_at
+        return at is not None and time.monotonic() >= at
 
     def _step(self, now: float) -> str:
         if self.lock.held and now - self._owner_checked > 20.0:
@@ -635,6 +704,8 @@ class Uploader:
         body = dict(self.manifest["create"])
         if self.create_sync:
             body["sync"] = self.create_sync
+        if self._sweep_refused:
+            body.pop("sweep", None)
         status, data, headers = self._send_json("POST", "/v1/runs", body)
         if status in (200, 201):
             self.state["created"] = True
@@ -653,6 +724,15 @@ class Uploader:
                 f"run id {self.run_id} is already used in another workspace, so it can't be uploaded here. Its "
                 f"journal stays at {self.dir}."
             )
+        if status == 404 and err.get("code") == "sweep_not_found" and body.get("sweep"):
+            # The run goes on without its sweep rather than not at all.
+            log.warning(
+                "Kaimei: there's no sweep %s in this workspace, so run %s is recorded without it.",
+                body.get("sweep"),
+                self.run_id,
+            )
+            self._sweep_refused = True
+            raise _Retry(0.0)
         if status in (404, 405):
             raise _Disable(
                 f"this Kaimei API ({self.client.base_url}) has no training routes yet (HTTP {status}). Run "
@@ -823,13 +903,17 @@ class Uploader:
                 log.warning("Kaimei: refused a change to run %s: %s", self.run_id, _error(data).get("message"))
                 status = 200
         elif record.type == T_FILE:
-            status, data, headers = self._send_file(record)
+            status, data, headers = self._send_file(record, pending)
         elif record.type in UNDERSTANDING:
             from .checkpoints import send
 
             status, data, headers = send(self, record, pending)
         elif record.type == T_LANDSCAPE:
             status, data, headers = self._send_landscape(record)
+        elif record.type in ARTIFACT_RECORDS:
+            from .artifacts import send as send_artifact
+
+            status, data, headers = send_artifact(self, record, pending)
         elif record.type == T_FINISH:
             body = dict(record.header)
             if pending.get("no_model"):
@@ -863,7 +947,7 @@ class Uploader:
             self._missing_run(data)
         self._refused(status, data, headers)
 
-    def _send_file(self, record: Record) -> Tuple[int, Any, Mapping[str, str]]:
+    def _send_file(self, record: Record, pending: Dict[str, Any]) -> Tuple[int, Any, Mapping[str, str]]:
         info = record.header
         named = str(info.get("path") or "")
         # Only a file inside this journal's folder: a journal handed over (kaimei sync) could name any file of yours,
@@ -872,6 +956,24 @@ class Uploader:
         try:
             if path is None or not path.is_file():
                 raise FileNotFoundError(named)
+            size = path.stat().st_size
+        except OSError:
+            log.warning("Kaimei: file %s of run %s is not in its journal folder; skipped.", named, self.run_id)
+            return 200, None, {}
+        if (info.get("upload") == "object" or size > MAX_FILE_BYTES) and not self._no_object_store:
+            return self._send_object(record, path, size, pending)
+        if size > MAX_FILE_BYTES:
+            # No object storage on this API: a file it can't take must not hold up the points behind it.
+            if self._said("file-over-16mb"):
+                log.warning(
+                    "Kaimei: file %s of run %s is over 16 MB, and this Kaimei API takes larger files only with object "
+                    "storage; it stays in the journal at %s.",
+                    info.get("name") or path.name,
+                    self.run_id,
+                    self.dir,
+                )
+            return 200, None, {}
+        try:
             content = path.read_bytes()
         except OSError:
             log.warning("Kaimei: file %s of run %s is not in its journal folder; skipped.", named, self.run_id)
@@ -898,6 +1000,166 @@ class Uploader:
                 )
             return 200, None, {}
         return status, data, answer
+
+    def _send_object(
+        self, record: Record, path: Path, size: int, pending: Dict[str, Any]
+    ) -> Tuple[int, Any, Mapping[str, str]]:
+        """A file sent straight to object storage (contract §3, large files): ask for an upload URL, PUT the bytes
+        there, then complete it. How far it got is kept in ``upload.json`` (``pending["object"]``), so a resend, or
+        ``kaimei sync`` after a crash, carries on from there instead of storing the file twice."""
+        info = record.header
+        name = str(info.get("name") or path.name)
+        state = pending.get("object")
+        if not isinstance(state, dict) or (not state.get("put") and _expired(state.get("expires_at"))):
+            asked = int(pending.get("object_asked") or 0) + 1
+            pending["object_asked"] = asked
+            body: Dict[str, Any] = {
+                "kind": str(info.get("kind") or "other"),
+                "name": name,
+                "size": size,
+                "sha256": str(info.get("sha256") or "") or _file_sha256(path),
+                "content_type": str(info.get("content_type") or "application/octet-stream"),
+            }
+            if info.get("key"):
+                body["key"] = str(info["key"])
+            if info.get("step") is not None:
+                body["step"] = int(info["step"])
+            # A new key for each URL asked for: the first one's answer (and its expired URL) is not given back again.
+            key = {"Idempotency-Key": f"{self.run_id}.{self.writer}.{record.start[0]}.{record.start[1]}.obj{asked}"}
+            status, data, headers = self._send_json("POST", f"/v1/runs/{self.run_id}/files/uploads", body, key)
+            err = _error(data)
+            code = err.get("code")
+            if status == 501 or (status in (404, 405) and code != "run_not_found"):
+                self._no_object_store = True
+                if self._said("no-object-store"):
+                    log.warning(
+                        "Kaimei: this Kaimei API (%s) has no object storage (%s); run files go to it as before, up "
+                        "to 16 MB each, and larger ones stay in the journal.",
+                        self.client.base_url,
+                        err.get("message") or f"HTTP {status}",
+                    )
+                pending.pop("object", None)
+                self._save()
+                return self._send_file(record, pending)
+            if status in (400, 413, 422) or (status == 403 and code == "quota_exceeded"):
+                if self._said(f"file-refused:{status}"):
+                    log.warning(
+                        "Kaimei: refused file %s of run %s (%s); it stays in the journal.",
+                        name,
+                        self.run_id,
+                        err.get("message") or f"HTTP {status}",
+                    )
+                return 200, None, {}
+            found = data.get("file") if isinstance(data, dict) else None
+            if status != 201 or not isinstance(found, dict) or not data.get("upload_url"):
+                return status, data, headers
+            state = {
+                "file": str(found.get("id")),
+                "url": str(data["upload_url"]),
+                "headers": dict(data.get("headers") or {}),
+                "expires_at": data.get("expires_at"),
+                "put": False,
+            }
+            pending["object"] = state
+            self._save()
+        if not state.get("put"):
+            status = self._put_object(state, path)
+            if status < 0:
+                return self._object_failed(name, "it could not be read")
+            if status in (400, 403):
+                # The URL expired or was refused, or the file is not the one declared: ask for a new URL.
+                pending.pop("object", None)
+                return self._object_again(pending, name)
+            if status >= 500 or status in (408, 429):
+                self.failures += 1
+                raise _Retry(_backoff(self.failures))
+            if status >= 300:
+                return self._object_failed(name, f"object storage answered HTTP {status}")
+            state["put"] = True
+            self._save()
+        status, data, headers = self._send_json(
+            "POST", f"/v1/runs/{self.run_id}/files/{state['file']}/complete", {}
+        )
+        code = _error(data).get("code")
+        if status == 409 and code == "upload_incomplete":
+            state["put"] = False  # PUT it again, to the same URL while it lasts
+            return self._object_again(pending, name)
+        if status == 404 and code == "file_not_found":
+            pending.pop("object", None)  # removed meanwhile (an upload left too long): start over
+            self._save()
+            raise _Retry(_backoff(max(1, self.failures)))
+        if status == 200:
+            return 201, data, headers
+        return status, data, headers
+
+    def _put_object(self, state: Mapping[str, Any], path: Path) -> int:
+        """PUT the file to its presigned URL, read from disk a chunk at a time as it goes. The URL is its own
+        credential: the request carries only the headers it was signed with (and the length), never this client's API
+        key. The status, or -1 when the file can't be read. Raises ``_Halted`` when ``drain``'s timeout passes
+        between two chunks (the state saved before the PUT stays, so it is sent again later)."""
+        headers = {str(k): str(v) for k, v in dict(state.get("headers") or {}).items()}
+        try:
+            handle = path.open("rb")
+        except OSError:
+            return -1
+
+        def chunks() -> Any:
+            while True:
+                if self._halted():
+                    raise _Halted()
+                block = handle.read(PUT_CHUNK)
+                if not block:
+                    return
+                yield block
+
+        try:
+            if not any(name.lower() == "content-length" for name in headers):
+                # Object storage takes no chunked uploads: the length is said, as httpx does for a file.
+                headers["Content-Length"] = str(os.fstat(handle.fileno()).st_size)
+            request = httpx.Request(
+                "PUT",
+                str(state["url"]),
+                headers=headers,
+                content=chunks(),
+                extensions={"timeout": OBJECT_TIMEOUT.as_dict()},
+            )
+            response = self._http().send(request, auth=None)
+            response.close()
+        except httpx.HTTPError as exc:
+            self.failures += 1
+            if self._said("object-unreachable"):
+                log.warning(
+                    "Kaimei: couldn't send file %s of run %s to object storage (%s); retrying.",
+                    path.name,
+                    self.run_id,
+                    type(exc).__name__,
+                )
+            raise _Retry(_backoff(self.failures)) from exc
+        finally:
+            handle.close()
+        return response.status_code
+
+    def _object_again(self, pending: Dict[str, Any], name: str) -> Tuple[int, Any, Mapping[str, str]]:
+        """Try the file again later, unless object storage refused it (or found it missing) too often already.
+        Outages and server errors are waited out as for every other record, and not counted here."""
+        tries = int(pending.get("object_tries") or 0) + 1
+        pending["object_tries"] = tries
+        self._save()
+        if tries >= OBJECT_TRIES:
+            return self._object_failed(name, f"refused {tries} times")
+        self.failures += 1
+        raise _Retry(_backoff(self.failures))
+
+    def _object_failed(self, name: str, why: str) -> Tuple[int, Any, Mapping[str, str]]:
+        if self._said(f"object-failed:{why}"):
+            log.warning(
+                "Kaimei: file %s of run %s couldn't be sent to object storage (%s); it stays in the journal at %s.",
+                name,
+                self.run_id,
+                why,
+                self.dir,
+            )
+        return 200, None, {}
 
     def _send_landscape(self, record: Record) -> Tuple[int, Any, Mapping[str, str]]:
         """``POST /v1/runs/{id}/landscapes`` (contract §7). One Kaimei won't take (over the plan's landscapes, too
@@ -933,26 +1195,33 @@ class Uploader:
         progress: Optional["Progress"] = None,
     ) -> bool:
         """Send everything in the journal now. ``True`` when all of it got there; ``False`` when uploading stopped,
-        ``timeout`` passed, or nothing went through for ``stall`` seconds."""
+        ``timeout`` passed, or nothing went through for ``stall`` seconds.
+
+        Never waits past ``timeout``: a step the upload thread is taking is waited for that long at most, and a
+        transfer in progress (here or on that thread) stops at its next chunk once it passes; ``upload.json`` keeps
+        how far it got, for a later step or ``kaimei sync``."""
         self.finishing = True
         begun = last = time.monotonic()
+        deadline = None if timeout is None else begun + timeout
+        # Left in place when this gives up, so a transfer still running on another thread stops too.
+        self._halt_at = deadline
         while True:
-            result = self.step()
+            result = self.step(None if deadline is None else deadline - time.monotonic())
             now = time.monotonic()
             if progress is not None:
                 progress.update(self.sent_points)
-            if result == DONE:
-                return self.disabled is None
-            if result == IDLE:
-                return True
+            if result in (DONE, IDLE):
+                self._halt_at = None
+                return result == IDLE or self.disabled is None
             if result == SENT:
                 last = now
-            if timeout is not None and now - begun > timeout:
+            if deadline is not None and now >= deadline:
                 return False
             if now - last > stall:
                 return False
             if result == WAIT:
-                time.sleep(max(0.01, min(self.next_try - time.monotonic(), 0.5)))
+                pause = max(0.01, min(self.next_try - time.monotonic(), 0.5))
+                time.sleep(pause if deadline is None else max(0.0, min(pause, deadline - time.monotonic())))
             self.lock.refresh()
 
 
@@ -1019,11 +1288,16 @@ class UploadWorker:
         self._wake.set()
 
     def remove(self, uploader: Uploader) -> None:
+        """Take an uploader back from the thread. Never waits: a step the thread is taking (a PUT of gigabytes, say)
+        goes on until it ends, or until its transfer is stopped by ``drain``'s timeout; ``step`` keeps two threads
+        from taking steps at once, and the thread neither steps nor retires an uploader taken back."""
         with self._lock:
             if uploader in self._uploaders:
                 self._uploaders.remove(uploader)
-        with uploader._mutex:
-            pass
+
+    def _listed(self, uploader: Uploader) -> bool:
+        with self._lock:
+            return uploader in self._uploaders
 
     def wake(self) -> None:
         self._wake.set()
@@ -1059,11 +1333,15 @@ class UploadWorker:
                     uploader.lock.refresh()
             sent = False
             for uploader in uploaders:
+                if not self._listed(uploader):
+                    continue  # taken back meanwhile (its run is finishing it)
+                # Read before the step: one begun before its run ended may have missed the last records.
+                finishing = uploader.finishing
                 result = uploader.step()
                 if result == SENT:
                     sent = True
                     self._last_progress = time.monotonic()
-                elif result == DONE or (result == IDLE and uploader.finishing):
+                elif result == DONE or (result == IDLE and finishing):
                     self._retire(uploader)
             if not sent:
                 self._wake.wait(0.2)
@@ -1071,8 +1349,9 @@ class UploadWorker:
 
     def _retire(self, uploader: Uploader) -> None:
         with self._lock:
-            if uploader in self._uploaders:
-                self._uploaders.remove(uploader)
+            if uploader not in self._uploaders:
+                return  # taken back during its step: whoever took it back ends it (and releases its lock)
+            self._uploaders.remove(uploader)
         self._last_progress = time.monotonic()
         uploader.lock.release()
         uploader.done.set()

@@ -238,12 +238,24 @@ def _send_probe_set(uploader: "Uploader", record: Record) -> Tuple[int, Any, Map
     refs = _state(uploader)
     header = dict(record.header)
     ref = str(header.pop("ref"))
+    inputs = header.pop("inputs", None)
+    digest = header.pop("inputs_sha256", None)
     if ref in refs["probe_sets"]:
+        if inputs and refs["probe_sets"][ref]:
+            _send_probe_inputs(uploader, record, ref, str(inputs), digest)
         return 200, None, {}
     status, data, headers = _post(uploader, "/v1/probe-sets", header, record, "probe-set")
     if status in (200, 201) and isinstance(data, dict):
         refs["probe_sets"][ref] = data.get("id")
+        if inputs:
+            # An API that answers a set without ``inputs`` has no route to link them: nothing is uploaded for it.
+            held = data.get("inputs", False)
+            refs.setdefault("probe_inputs", {})[ref] = (
+                "old-api" if held is False else "linked" if isinstance(held, dict) and held.get("sha256") == digest else None
+            )
         uploader._save()
+        if inputs:
+            _send_probe_inputs(uploader, record, ref, str(inputs), digest)
         return 200, data, headers
     from .uploader import _error
 
@@ -260,6 +272,80 @@ def _send_probe_set(uploader: "Uploader", record: Record) -> Tuple[int, Any, Map
     refs["probe_sets"][ref] = None
     uploader._save()
     return 200, None, {}
+
+
+def _send_probe_inputs(uploader: "Uploader", record: Record, ref: str, named: str, digest: Optional[str]) -> None:
+    """Upload a probe set's inputs (``run.probe(..., upload_inputs=True)``) as a run file and link them to the set.
+    Each step is remembered, so a retry goes on where it stopped. A refusal, or an API without the route, is said once
+    and the set goes on without them; a failure to reach Kaimei is retried as the record is."""
+    from .uploader import _error
+
+    refs = _state(uploader)
+    done = refs.setdefault("probe_inputs", {})
+    state = done.get(ref)
+    if state in ("linked", "skipped"):
+        return
+    if state == "old-api":
+        if uploader._said("probe-inputs-old-api"):
+            log.warning(
+                "Kaimei: this Kaimei API (%s) can't take probe inputs yet; run %s's checkpoint filmstrip needs a newer "
+                "one. Training goes on.",
+                uploader.client.base_url,
+                uploader.run_id,
+            )
+        done[ref] = "skipped"
+        uploader._save()
+        return
+    probe_set = refs["probe_sets"].get(ref)
+
+    def give_up(why: str) -> None:
+        if uploader._said(f"probe-inputs-refused:{ref}"):
+            log.warning("Kaimei: the inputs of probe set %s of run %s weren't uploaded: %s", probe_set, uploader.run_id, why)
+        done[ref] = "skipped"
+        uploader._save()
+
+    file_id = state.get("file") if isinstance(state, dict) else None
+    if file_id is None:
+        path = inside(uploader.dir, named)
+        try:
+            if path is None or not path.is_file():
+                raise FileNotFoundError(named)
+            content = path.read_bytes()
+        except OSError:
+            give_up("the file is gone from the journal")
+            return
+        form = {"kind": "other", "key": f"probes/{record.header.get('name') or probe_set}/inputs", "name": "inputs.npz"}
+        headers = {"Idempotency-Key": f"{uploader.run_id}.{uploader.writer}.probe-inputs.{record.start[0]}.{record.start[1]}"}
+        status, data, answer = uploader._request(
+            "POST",
+            f"/v1/runs/{uploader.run_id}/files",
+            data=form,
+            files={"file": ("inputs.npz", content, "application/octet-stream")},
+            headers=headers,
+        )
+        if status in (200, 201) and isinstance(data, dict) and data.get("id"):
+            file_id = str(data["id"])
+            done[ref] = {"file": file_id}
+            uploader._save()
+        elif status == 404 and _error(data).get("code") == "run_not_found":
+            uploader._missing_run(data)
+        elif status in (400, 403, 404, 405, 409, 413, 415, 422):
+            give_up(_error(data).get("message") or f"HTTP {status}")
+            return
+        else:
+            uploader._refused(status, data, answer)
+    raw = json.dumps({"run": uploader.run_id, "file": file_id}).encode("utf-8")
+    status, data, answer = uploader._request(
+        "PUT", f"/v1/probe-sets/{probe_set}/inputs", content=raw, headers={"Content-Type": "application/json"}
+    )
+    if status == 200:
+        done[ref] = "linked"
+        uploader._save()
+    elif status in (400, 403, 404, 405, 409, 413, 422):
+        code = _error(data).get("code")
+        give_up(_error(data).get("message") or (f"HTTP {status}" if code else "this Kaimei API has no route for them"))
+    else:
+        uploader._refused(status, data, answer)
 
 
 def _send_checkpoint(uploader: "Uploader", record: Record, pending: Dict[str, Any]) -> Tuple[int, Any, Mapping[str, str]]:
