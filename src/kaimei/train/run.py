@@ -55,6 +55,7 @@ from ._util import (
     new_run_id,
     new_writer_id,
     now_ms,
+    read_json,
     run_url,
     warn_once,
 )
@@ -258,6 +259,7 @@ class Run(Listener):
         framework: Optional[str] = None,
         parent_run_id: Optional[str] = None,
         sweep: Optional[str] = None,
+        model: Any = None,
         console: bool = True,
         environment: bool = True,
         code: Union[bool, str] = True,
@@ -361,6 +363,10 @@ class Run(Listener):
                 create["project"] = project
             if sweep:
                 create["sweep"] = str(sweep)
+            linked = model_ref(model)
+            if linked is not None:
+                # In the create body the journal keeps, so after, offline and `kaimei sync` link it when they create it.
+                create["model"] = linked
             manifest = {
                 "format": 1,
                 "run_id": run_id,
@@ -421,7 +427,14 @@ class Run(Listener):
             earlier = manifest["create"]
             changes = {
                 key: value
-                for key, value in (("name", name), ("tags", self._tags), ("notes", notes), ("group", group), ("job_type", job_type))
+                for key, value in (
+                    ("name", name),
+                    ("tags", self._tags),
+                    ("notes", notes),
+                    ("group", group),
+                    ("job_type", job_type),
+                    ("model", model_ref(model)),
+                )
                 if value is not None and value != earlier.get(key)
             }
             if changes:
@@ -1043,6 +1056,94 @@ class Run(Listener):
         """For adapters: the model a stop checkpoint or a probe evaluation uses when none is given."""
         self._last_model = model
 
+    # --- registered models ----------------------------------------------------------------------------------------
+
+    def link_model(self, model: Any) -> None:
+        """Link the run to a registered Kaimei model (its slug or id, or the model object a call returned), so the run
+        is on that model's Training tab; ``None`` unlinks it. Sent through the journal like ``run.name = ...``, so it
+        reaches Kaimei in every sync mode. A model Kaimei doesn't know is said once and the run stays as it was;
+        never raises."""
+        try:
+            self._patch({"model": model_ref(model)})
+        except Exception:  # noqa: BLE001
+            warn_once("link-model-failed", "Kaimei: linking run %s to a model failed.", self.id, exc_info=True)
+
+    def register_checkpoint(
+        self,
+        checkpoint: Union[Checkpoint, str],
+        *,
+        name: Optional[str] = None,
+        slug: Optional[str] = None,
+        project: Optional[str] = None,
+        description: Optional[str] = None,
+        link: bool = True,
+        timeout: float = 120.0,
+    ) -> APIObject:
+        """Make a checkpoint's model a registered Kaimei model, and return it (as ``client.models.retrieve`` does).
+
+        ``checkpoint`` is what ``run.checkpoint(...)`` returned, or a checkpoint's ``ckp_…`` id. The model is the
+        checkpoint's own (same id and structure), now listed with the workspace's models, counted in the plan's and
+        kept when the run is deleted. Left out, ``name`` is the run's, ``slug`` is made from the name, ``project``
+        is the run's and ``description`` names the run and step; with ``link`` (default) the run is linked to it.
+
+        Kaimei has to be able to run the checkpoint, so record it with ``run.checkpoint(model, upload="structure")``:
+        the default ``upload="auto"`` summarises the weights, and Kaimei refuses it (``checkpoint_not_runnable``).
+
+        Unlike logging, this asks Kaimei now. It first waits, up to ``timeout`` seconds, for the uploader to have sent
+        the checkpoint and its structure (a ``sync="after"`` run sends them when it finishes, so call this after
+        ``run.finish()`` there). It raises the API's error when Kaimei refuses (a :class:`kaimei.KaimeiError` with
+        its ``code``), and ``RuntimeError`` when the run can't reach Kaimei (offline, no API key) or the checkpoint
+        wasn't sent in time; ``kaimei sync`` then ``client.runs.register_checkpoint(run_id, checkpoint_id)`` does it
+        later."""
+        client = self._client
+        if client is None or self.sync == "offline" or self._no_key:
+            raise RuntimeError(
+                f"Kaimei: run {self.id} doesn't reach Kaimei (offline, or no API key), so its checkpoint can't be "
+                f'registered now. Upload it with `kaimei sync "{self.dir}"`, then call '
+                "client.runs.register_checkpoint(run_id, checkpoint_id)."
+            )
+        checkpoint_id = self._checkpoint_id(checkpoint, timeout)
+        model: APIObject = client.runs.register_checkpoint(
+            self.id, checkpoint_id, name=name, slug=slug, project=project, description=description, link=link
+        )
+        return model
+
+    def _checkpoint_id(self, checkpoint: Union[Checkpoint, str], timeout: float) -> str:
+        """Kaimei's id of a checkpoint, once the uploader has sent it and the structure it was recorded with."""
+        if isinstance(checkpoint, str):
+            if not checkpoint.startswith("ckp_"):
+                raise ValueError(f"A checkpoint is what run.checkpoint returned, or its ckp_ id, not {checkpoint!r}.")
+            return checkpoint
+        if not isinstance(checkpoint, Checkpoint):
+            raise TypeError(f"A checkpoint is what run.checkpoint returned, or its ckp_ id, not {type(checkpoint).__name__}.")
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            uploader = self._uploader
+            state = uploader.state if uploader is not None else read_json(self.dir / _uploads.STATE)
+            refs = state.get("understanding") if isinstance(state, dict) else None
+            done = ((refs or {}).get("checkpoints") or {}).get(checkpoint.ref) if isinstance(refs, dict) else None
+            if isinstance(done, dict) and done.get("id"):
+                model = done.get("model")
+                # One recorded with a structure is ready once that structure was sent (or given up on: Kaimei says why).
+                if not (checkpoint.structure and isinstance(model, dict) and model.get("id") and not done.get("structure")):
+                    return str(done["id"])
+            if uploader is not None and uploader.disabled:
+                raise RuntimeError(f"Kaimei: run {self.id} stopped uploading ({uploader.disabled}).")
+            if self.sync != "live" and not self._closed and (uploader is None or uploader not in _uploads.UPLOADS.pending()):
+                raise RuntimeError(
+                    f'Kaimei: run {self.id} (sync="{self.sync}") sends its checkpoints when it finishes; call '
+                    "register_checkpoint after run.finish()."
+                )
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Kaimei: checkpoint {checkpoint.label or checkpoint.ref} of run {self.id} wasn't sent to Kaimei "
+                    f"within {timeout:g} s; try again, or pass a longer timeout."
+                )
+            if not self._closed:
+                self._flush()
+            _uploads.UPLOADS.wake()
+            time.sleep(0.1)
+
     def probe(
         self,
         examples: Any,
@@ -1522,7 +1623,7 @@ class Run(Listener):
         self,
         status: Optional[str] = None,
         *,
-        model: Optional[str] = None,
+        model: Any = None,
         summary: Optional[Mapping[str, Any]] = None,
         exit_code: Optional[int] = None,
         wait: bool = True,
@@ -1530,7 +1631,7 @@ class Run(Listener):
         _exit: Optional[Dict[str, Any]] = None,
     ) -> None:
         """End the run: ``status`` is ``finished`` (or ``stopped`` when a stop was asked for), ``failed``,
-        ``crashed`` or ``stopped``. ``model`` links it to an existing Kaimei model (slug or id).
+        ``crashed`` or ``stopped``. ``model`` links it to an existing Kaimei model (slug, id or model object).
 
         Live runs send what is left; ``after`` runs upload everything now with a progress bar; offline runs say
         how to ``kaimei sync`` them. With ``wait=False`` the upload goes on in the background (and the process
@@ -1556,7 +1657,7 @@ class Run(Listener):
                 "ended_at": iso(),
                 "exit": exit_body,
                 "summary": json_safe(self.summary.as_dict()),
-                "model": model,
+                "model": model_ref(model),
             }
             with self._lock:
                 self._sealed = True
@@ -1678,6 +1779,20 @@ def _plain(value: Any) -> Dict[str, Any]:
     if hasattr(value, "__dict__"):
         return {k: v for k, v in vars(value).items() if not k.startswith("_")}
     raise TypeError(f"config is a mapping (or a Namespace, dataclass or object with fields), not {type(value).__name__}")
+
+
+def model_ref(model: Any) -> Optional[str]:
+    """A registered model as the API takes it: its slug or id, from a string or a model object (or mapping) a call
+    returned; ``None`` stays ``None``."""
+    if model is None:
+        return None
+    if isinstance(model, str):
+        return model.strip() or None
+    for key in ("id", "slug"):
+        found = model.get(key) if isinstance(model, Mapping) else getattr(model, key, None)
+        if isinstance(found, str) and found:
+            return found
+    raise TypeError(f"A model is its slug or id, or a model object, not {type(model).__name__}.")
 
 
 def _merge_patch(into: Dict[str, Any], changes: Mapping[str, Any]) -> None:
@@ -1927,7 +2042,9 @@ def init(project: Optional[str] = None, **kwargs: Any) -> Run:
     """Start a training run and make it the current one. A run still open from an earlier ``init`` is finished
     first (its upload goes on in the background). See :class:`kaimei.train.Run` for every parameter; the common
     ones are ``project``, ``name``, ``config``, ``sync`` (``"live"``, ``"after"`` or ``"offline"``), ``detail``,
-    ``group``, ``tags``, ``dir``, ``id``/``resume`` and ``sweep`` (a sweep's id: the run is one of its trials).
+    ``group``, ``tags``, ``dir``, ``id``/``resume``, ``sweep`` (a sweep's id: the run is one of its trials) and
+    ``model`` (a registered model's slug or id, or the model object: the run is on that model's Training tab from the
+    start; ``run.link_model`` changes it later).
 
     Inside ``kaimei.sweep_agent``'s function, the run is the agent's trial: ``config`` holds the trial's values (over any
     given) and ``sweep`` is set."""
