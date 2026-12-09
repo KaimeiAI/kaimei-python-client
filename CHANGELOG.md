@@ -18,8 +18,9 @@ run with a `PATCH` instead and `run.register_checkpoint` is refused, as the API 
   it: listed, counted in the plan's models and kept when the run is deleted, linked to the run by default. It waits
   (`timeout=120`) for the uploader to have sent the checkpoint and its structure; a `sync="after"` run sends them when
   it finishes, so it is called after `run.finish()` there. Kaimei must be able to run the checkpoint, so record it
-  with `upload="structure"`; one recorded with the default `upload="auto"` has its weights summarised and is refused
-  (`checkpoint_not_runnable`). Unlike logging it raises: the API's refusal as a `KaimeiError` with its `code`, and
+  with `upload="structure"` (and a classifier's task, `structure={"task": ...}`, or it is read as a regression that
+  doesn't match the model's own answers); one recorded with the default `upload="auto"` has its weights summarised and
+  is refused (`checkpoint_not_runnable`). Unlike logging it raises: the API's refusal as a `KaimeiError` with its `code`, and
   `RuntimeError` offline, without an API key, or when the checkpoint wasn't sent in time.
   `client.runs.checkpoints(run_id)` and `client.runs.register_checkpoint(run_id, checkpoint_id, ...)` call the routes
   directly. The register route needs API 1.19.0.
