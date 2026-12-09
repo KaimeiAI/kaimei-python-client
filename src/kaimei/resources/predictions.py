@@ -118,6 +118,18 @@ class Predictions(Resource):
         # An id can hold anything a path can't, such as ? or #.
         return self._get(f"/v1/predictions/{quote(prediction_id, safe='/')}")
 
+    def delete(self, prediction_id: str, *, reason: Optional[str] = None) -> APIObject:
+        """Delete a logged prediction with every explanation of it and what was recorded as decided (Kaimei API
+        1.19.0), as ``decisions.delete`` does.
+
+        This cannot be undone. The audit log keeps that it was deleted, by whom, and the ``reason`` you give. A
+        prediction under a hold is not deleted: the call raises a conflict error.
+        """
+        path = f"/v1/predictions/{quote(prediction_id, safe='/')}"
+        if reason:
+            path += "?reason=" + quote(str(reason), safe="")
+        return self._delete(path)
+
     def list(
         self,
         *,
@@ -129,9 +141,14 @@ class Predictions(Resource):
         cursor: Optional[str] = None,
         since: Optional[Union[str, datetime]] = None,
         until: Optional[Union[str, datetime]] = None,
+        environment: Optional[str] = None,
     ) -> Page:
         """A page of predictions, newest first. ``since`` / ``until`` keep those logged in that window; ``cursor``
-        (a page's ``next_cursor``) starts after that page. :meth:`iterate` follows cursors for you."""
+        (a page's ``next_cursor``) starts after that page. :meth:`iterate` follows cursors for you.
+
+        ``environment`` is whose traffic: ``"live"`` (logged with live keys or by people signed in), ``"test"``
+        (logged with test keys) or ``"all"`` (Kaimei API 1.19.0). Left out, the traffic of the caller's own kind
+        of key."""
         params: Dict[str, Any] = {
             "model": model,
             "source": source,
@@ -140,6 +157,7 @@ class Predictions(Resource):
             "cursor": cursor,
             "since": since,
             "until": until,
+            "environment": environment,
         }
         if has_actual is not None:
             params["has_actual"] = "true" if has_actual else "false"

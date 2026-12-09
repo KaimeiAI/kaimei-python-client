@@ -1092,7 +1092,7 @@ reads per-layer matrices (`layers`), distributions and landscapes.
 
 | Attribute | Endpoints |
 | --- | --- |
-| `client.models` | `/v1/models` |
+| `client.models` | `/v1/models` (`sort`, versions, aliases: `aliases`, `set_alias`, `rollback_alias`, `delete_alias`) |
 | `client.predictions` | `/v1/predictions` |
 | `client.explanations` | `/v1/explanations` |
 | `client.decisions` | `/v1/decisions` (records, `explain`, `pdf`, `save_pdf`) |
@@ -1108,7 +1108,9 @@ reads per-layer matrices (`layers`), distributions and landscapes.
 | `client.runs` | `/v1/runs` (training runs: `list`, `get`, `update`, `stop`, `delete`, `export`, `series`, `points`) |
 | `client.health()` | `/health` |
 
-Errors raise `kaimei.KaimeiError` subclasses (`AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `RateLimitError`, …) and expose `.code`, `.type`, `.status_code`, `.request_id` (quote it when asking for help) and `.retry_after` (seconds the API asked you to wait, when it said). `PermissionError` remains an alias of `PermissionDeniedError`.
+Every request asks for the dated API version the client is written for, `Kaimei-Version: 2026-12-09` (`kaimei.API_VERSION`), so it is answered the same way whatever version the workspace is pinned to. `Kaimei(api_version="2026-12-08")` asks for another, and `api_version=None` lets the workspace's pinned version answer (`client.organization.api_version()` reads it, `set_api_version` moves it). `client.last_api_version` is the version the latest answer came under.
+
+Errors raise `kaimei.KaimeiError` subclasses (`AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `RateLimitError`, …) and expose `.code`, `.type`, `.status_code`, `.request_id` (quote it when asking for help), `.retry_after` (seconds the API asked you to wait, when it said) and `.api_version` (the dated version the error was given under). `PermissionError` remains an alias of `PermissionDeniedError`.
 
 429 responses are retried after the `Retry-After` the API sends, when it asks for 30 seconds or less; past that the call raises `RateLimitError` at once, with `.retry_after`, so it never holds your thread for long. GET requests also retry 502/503/504, and a request that never reached the server is retried whatever its method. Waits between attempts are jittered and add up to at most `max_retry_wait` (60 seconds) per call. A connection must open within `connect_timeout` (10 seconds); a response may take up to `timeout` (120 seconds), or pass an `httpx.Timeout`.
 

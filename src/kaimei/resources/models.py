@@ -20,9 +20,10 @@ from typing import (
     Tuple,
     Union,
 )
+from urllib.parse import quote
 
 from .._http import encode_json
-from .._objects import APIObject
+from .._objects import APIObject, wrap
 from ..errors import APIStatusError, KaimeiError
 from ..structure import (
     EXTERNALIZE_ABOVE,
@@ -172,7 +173,10 @@ class Models(Resource):
         unassigned: Optional[bool] = None,
         limit: int = 50,
         offset: int = 0,
+        sort: Optional[str] = None,
     ) -> Page:
+        """A page of models. ``sort`` is ``"-updated_at"`` (the API's default: last changed first),
+        ``"created_at"``, ``"-created_at"``, ``"name"`` or ``"-name"`` (Kaimei API 1.19.0)."""
         return self._page(
             "/v1/models",
             {
@@ -183,6 +187,7 @@ class Models(Resource):
                 "unassigned": unassigned,
                 "limit": limit,
                 "offset": offset,
+                "sort": sort,
             },
         )
 
@@ -228,6 +233,26 @@ class Models(Resource):
     def delete_version(self, model: str, version: str):
         return self._delete(f"/v1/models/{model}/versions/{version}")
 
+    # --- aliases (Kaimei API 1.19.0) ---
+
+    def aliases(self, model: str) -> Page:
+        """The aliases of a model's lineage (its versions), such as ``prod`` or ``staging``, each with the version
+        it names. ``"<slug>@<alias>"`` names that version anywhere a model is asked for."""
+        return self._page(f"/v1/models/{model}/aliases")
+
+    def set_alias(self, model: str, name: str, target: str) -> APIObject:
+        """Point the alias ``name`` of ``model``'s lineage at ``target``, one of its versions (an id or a slug),
+        making the alias if it is new. Moving it keeps where it pointed, for :meth:`rollback_alias`."""
+        return self._put(f"/v1/models/{model}/aliases/{_alias(name)}", {"model": target})
+
+    def rollback_alias(self, model: str, name: str) -> APIObject:
+        """Point the alias ``name`` back at the version it named before it last moved."""
+        return self._post(f"/v1/models/{model}/aliases/{_alias(name)}/rollback")
+
+    def delete_alias(self, model: str, name: str):
+        """Remove the alias ``name``. The version it named is not changed."""
+        return self._delete(f"/v1/models/{model}/aliases/{_alias(name)}")
+
     def predict(self, model: str, *, input: Mapping[str, Any], log: bool = True, metadata: Optional[Mapping[str, Any]] = None):
         row = self._check_gaps(model, dict(input))
         return self._post(
@@ -235,10 +260,13 @@ class Models(Resource):
             compact({"input": row, "log": log, "metadata": dict(metadata) if metadata else None}),
         )
 
-    def stats(self, model: str, *, days: int = 30):
-        return self._get(f"/v1/models/{model}/stats", {"days": days})
+    def stats(self, model: str, *, days: int = 30, environment: Optional[str] = None):
+        """Usage and behaviour over the last ``days``. ``environment`` is the traffic read: ``"live"``, ``"test"``
+        or ``"all"`` (Kaimei API 1.19.0); left out, that of the caller's own kind of key. The same holds for every
+        read of logged traffic below that takes it."""
+        return self._get(f"/v1/models/{model}/stats", {"days": days, "environment": environment})
 
-    def performance(self, model: str, *, window: str = "week", days: int = 90):
+    def performance(self, model: str, *, window: str = "week", days: int = 90, environment: Optional[str] = None):
         """Quality against the outcomes attached to logged predictions: overall, and per ``day`` / ``week`` / ``month``.
 
         ``overall`` holds the metrics (accuracy, precision, recall, F1, AUC, Brier, calibration and the confusion
@@ -246,9 +274,11 @@ class Models(Resource):
         regression); ``series`` the headline numbers per window; ``coverage`` the share of predictions with an outcome.
         ``days=0`` reads the whole history, back to the first logged prediction (Kaimei API 1.6.0).
         """
-        return self._get(f"/v1/models/{model}/performance", {"window": window, "days": days})
+        return self._get(
+            f"/v1/models/{model}/performance", {"window": window, "days": days, "environment": environment}
+        )
 
-    def pr_curve(self, model: str, *, days: int = 90):
+    def pr_curve(self, model: str, *, days: int = 90, environment: Optional[str] = None):
         """Precision against recall at every threshold, over the last ``days`` of outcomes; ``None`` without one.
 
         For a two-class model whose logged predictions carry a score. ``points`` (lowest threshold first) give the
@@ -257,7 +287,7 @@ class Models(Resource):
         positives. ``pandas.DataFrame(curve.points)`` makes a table; :func:`kaimei.threshold_for` picks a threshold.
         The average precision is in ``performance(...).overall.average_precision``.
         """
-        report = self.performance(model, days=days)
+        report = self.performance(model, days=days, environment=environment)
         return (report.get("overall") or {}).get("pr_curve")
 
     def set_performance_metric(self, model: str, metric: Optional[str]):
@@ -294,6 +324,7 @@ class Models(Resource):
         segment_low: Optional[float] = None,
         segment_high: Optional[float] = None,
         bins: int = 24,
+        environment: Optional[str] = None,
     ):
         """What was logged for a model over the last ``days``, and what a drift check would have found along it.
         ``days=0`` reads the whole history (Kaimei API 1.6.0), with the window widened where it cannot hold it.
@@ -350,11 +381,12 @@ class Models(Resource):
                     "segment_low": segment_low,
                     "segment_high": segment_high,
                     "bins": bins if bins != 24 else None,
+                    "environment": environment,
                 }
             ),
         )
 
-    def population(self, model: str, *, days: int = 30, limit: int = 2000):
+    def population(self, model: str, *, days: int = 30, limit: int = 2000, environment: Optional[str] = None):
         """A model's logged predictions one by one, and the ways they group.
 
         ``days=0`` reads the whole history (Kaimei API 1.6.0). ``rows`` holds the newest ``limit`` predictions of the
@@ -369,7 +401,9 @@ class Models(Resource):
         Nothing is run and nothing is stored, so this works for any model, one Kaimei cannot run included; a
         model whose inputs are pictures, text or series is grouped by its metadata and its answers.
         """
-        return self._get(f"/v1/models/{model}/population", {"days": days, "limit": limit})
+        return self._get(
+            f"/v1/models/{model}/population", {"days": days, "limit": limit, "environment": environment}
+        )
 
     def alpha(
         self,
@@ -382,6 +416,7 @@ class Models(Resource):
         date: Optional[str] = None,
         segments: Optional[Sequence[str]] = None,
         factors: bool = True,
+        environment: Optional[str] = None,
     ):
         """How well a return forecast ranked each date's universe, and whether that is holding up, over the last
         ``days`` (``0`` for the whole history).
@@ -407,6 +442,7 @@ class Models(Resource):
             "date": date,
             "segments": ",".join(segments) if segments is not None else None,
             "factors": "true" if factors else "false",
+            "environment": environment,
         }
         return self._get(f"/v1/models/{model}/alpha", compact(params))
 
@@ -418,6 +454,7 @@ class Models(Resource):
         *,
         k: int = 10,
         source: str = "reference",
+        environment: Optional[str] = None,
     ):
         """The rows Kaimei already holds that are most like one case, and what was true of them.
 
@@ -439,7 +476,9 @@ class Models(Resource):
         weighing the same. A value that is ``None`` or NaN is missing.
 
         Nothing is run and nothing is stored, so a key that only reads can call it. A model whose inputs are
-        not all single values (a picture, a text, a series) answers ``422``.
+        not all single values (a picture, a text, a series) answers ``422``. ``environment`` is the logged traffic
+        ``source="predictions"`` and ``prediction_id`` draw on: ``"live"``, ``"test"`` or ``"all"`` (Kaimei API
+        1.19.0).
         """
         if (input is None) == (prediction_id is None):
             raise ValueError("Pass either input (the case's inputs) or prediction_id (a logged prediction).")
@@ -447,9 +486,13 @@ class Models(Resource):
         if input is not None:
             # A gap in a table is NaN there and null on the wire: the value is missing.
             row = {str(key): (None if isinstance(value, float) and value != value else value) for key, value in dict(input).items()}
-        return self._post(
-            f"/v1/models/{model}/similar",
-            compact({"input": row, "prediction_id": prediction_id, "k": k, "source": source}),
+        return wrap(
+            self._client._request(
+                "POST",
+                f"/v1/models/{model}/similar",
+                params={"environment": environment},
+                json_body=compact({"input": row, "prediction_id": prediction_id, "k": k, "source": source}),
+            )
         )
 
     def holdings(self, model: str):
@@ -507,7 +550,15 @@ class Models(Resource):
         raw = self._client._request("GET", f"/v1/models/{model}/case-study", params={"format": "markdown"}, raw=True)
         return bytes(raw).decode("utf-8")
 
-    def compare(self, model: str, other: str, *, source: str = "reference", limit: int = 500):
+    def compare(
+        self,
+        model: str,
+        other: str,
+        *,
+        source: str = "reference",
+        limit: int = 500,
+        environment: Optional[str] = None,
+    ):
         """Run two models on the same rows: how far they agree, how each scores, and where they part.
 
         The rows are ``model``'s: its reference rows (``source="reference"``) or the inputs of its newest logged
@@ -524,8 +575,14 @@ class Models(Resource):
         that only reads can call it (with ``source="predictions"`` it must be able to read predictions). It has
         hourly and daily allowances of its own and is refused once the month's analyses are used up.
         To see why the two answer a row as they do, explain that row with each (``client.explanations.create``).
+        With ``source="predictions"``, ``environment`` is whose logged traffic: ``"live"``, ``"test"`` or ``"all"``
+        (Kaimei API 1.19.0).
         """
-        return self._get(f"/v1/models/{model}/comparison", {"with": other, "source": source, "limit": limit})
+        return self._get(
+            f"/v1/models/{model}/comparison",
+            {"with": other, "source": source, "limit": limit, "environment": environment},
+        )
+
     def evidence(self, model: str, *, fresh_days: Optional[int] = None) -> APIObject:
         """What Kaimei holds for a model against the requirements its guides cover, requirement by requirement.
 
@@ -580,10 +637,33 @@ class Models(Resource):
         labels: Optional[List[Any]] = None,
         mode: str = "replace",
     ):
+        """Store a model's reference data: ``rows`` (and their ``labels``) in place of what it has, or with
+        ``mode="append"`` after it.
+
+        Appending goes to ``POST /v1/models/{model}/reference-data/rows`` (Kaimei API 1.19.0), as ``PUT`` with
+        ``mode="append"`` is deprecated there; an API without that route is sent the ``PUT``.
+        """
+        if mode == "append":
+            return self._append_reference_rows(model, rows=rows, labels=labels)
         return self._put(
             f"/v1/models/{model}/reference-data",
             compact({"rows": [dict(r) for r in rows], "labels": labels, "mode": mode}),
         )
+
+    def _append_reference_rows(
+        self, model: str, *, rows: Sequence[Mapping[str, Any]], labels: Optional[List[Any]] = None
+    ):
+        body = compact({"rows": [dict(r) for r in rows], "labels": labels})
+        if not getattr(self, "_no_rows_route", False):
+            try:
+                return self._post(f"/v1/models/{model}/reference-data/rows", body)
+            except KaimeiError as exc:
+                # An API before 1.19.0 has no such route (a 404 or 405 with no code, unlike a missing model's):
+                # nothing was stored, so append the old way, and send the next pieces straight there.
+                if exc.status_code not in (404, 405) or exc.code:
+                    raise
+                self._no_rows_route = True
+        return self._put(f"/v1/models/{model}/reference-data", {**(body or {}), "mode": "append"})
 
     def reference_data(self, model: str, *, sample: int = 5):
         """A summary of a model's reference data: how many ``rows`` it has, whether they have labels, and
@@ -1787,6 +1867,14 @@ def _columns_as_read(X: Any, names: Sequence[str], spec: Mapping[str, Any]) -> A
             param="X",
         )
     return table
+
+
+def _alias(name: str) -> str:
+    """An alias's name as one segment of a path."""
+    wanted = str(name).strip()
+    if not wanted:
+        raise ValueError("An alias needs a name, such as 'prod'.")
+    return quote(wanted, safe="")
 
 
 def _window(span: Optional[Tuple[int, Optional[int]]], name: str) -> Optional[str]:

@@ -30,6 +30,11 @@ IDEMPOTENT_METHODS = {"GET", "HEAD", "OPTIONS"}
 #: Failures that happen before a request reaches the server, so any method can be retried.
 NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 IDEMPOTENCY_HEADER = "Idempotency-Key"
+#: The dated API version this client is written for (Kaimei API 1.19.0). It is sent with every request, so the client
+#: is answered the same way whatever version its workspace is pinned to; ``Kaimei(api_version=...)`` asks for another,
+#: and ``api_version=None`` sends none, so the workspace's own is used.
+API_VERSION = "2026-12-09"
+VERSION_HEADER = "Kaimei-Version"
 
 
 def new_idempotency_key() -> str:
@@ -49,6 +54,7 @@ class Transport:
         max_retries: int = 3,
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         max_retry_wait: float = MAX_RETRY_WAIT,
+        api_version: Optional[str] = API_VERSION,
     ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
@@ -63,9 +69,14 @@ class Transport:
         }
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        if api_version:
+            headers[VERSION_HEADER] = api_version
         if extra_headers:
             headers.update(extra_headers)
         self._client = httpx.Client(base_url=self.base_url, timeout=timeout, headers=headers)
+        #: The dated version the latest answer that named one was given under (its ``Kaimei-Version``), on any
+        #: thread. None until then, and always from an API before 1.19.0.
+        self.answered_version: Optional[str] = None
         #: The paths on which this server has answered with the Idempotency-Key it was sent. Only a POST to one of
         #: them is retried after a timeout: a server ignores the key on a route that doesn't take it (any route
         #: before 1.9.0, analyses before 1.10.0) and would apply the POST again.
@@ -132,6 +143,7 @@ class Transport:
                 waited += delay
                 continue
 
+            self.answered_version = response.headers.get(VERSION_HEADER) or self.answered_version
             if idempotency_key and response.headers.get(IDEMPOTENCY_HEADER) == idempotency_key:
                 self.keys_honoured_on.add(path)
             if raw and 200 <= response.status_code < 300:
