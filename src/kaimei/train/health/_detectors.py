@@ -2250,7 +2250,8 @@ def _dead_units(ctx: _Context) -> Optional[List[Finding]]:
 
     def describe(layer: str, values: List[Optional[float]], index: int, first: int) -> Tuple[str, str, Dict[str, Any]]:
         earliest = next((v for v in values if v is not None), None)
-        at = f"{_pct(values[index] or 0.0)} of {layer}'s outputs are exactly zero at step {_steps(matrix.step[rows[index]])}"
+        step = _steps(matrix.step[rows[index]])
+        at = f"{_pct(values[index] or 0.0)} of {layer}'s outputs are exactly zero at step {step}"
         if earliest is not None and earliest > share:
             summary = f"{at}, and {_pct(earliest)} were at the first check: these units never came alive."
         else:
