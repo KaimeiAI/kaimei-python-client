@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Runs linked to registered models.** `kaimei.init(..., model="credit-risk")` (a slug, an id or a model object)
+  links the run when it is created: `model` goes in the create body the journal keeps, so `sync="after"`, offline
+  runs and `kaimei sync` link it too, and a resumed run given another model is relinked. A model the workspace lacks
+  is said once and the run is recorded unlinked; against an API from before `model` on create, the client links the
+  run with a `PATCH` instead. `run.link_model(model)` links it at any time (`None` unlinks), through the journal like
+  `run.name = ...`, and `run.finish(model=)` takes a model object too.
+- **`run.register_checkpoint(checkpoint, *, name=None, slug=None, project=None, description=None, link=True)`**
+  makes a checkpoint's model (what `run.checkpoint(...)` returned, or a `ckp_…` id) a registered model and returns
+  it: listed, counted in the plan's models and kept when the run is deleted, linked to the run by default. It waits
+  (`timeout=120`) for the uploader to have sent the checkpoint and its structure; a `sync="after"` run sends them when
+  it finishes, so it is called after `run.finish()` there. Kaimei must be able to run the checkpoint, so record it
+  with `upload="structure"`; one recorded with the default `upload="auto"` has its weights summarised and is refused
+  (`checkpoint_not_runnable`). Unlike logging it raises: the API's refusal as a `KaimeiError` with its `code`, and
+  `RuntimeError` offline, without an API key, or when the checkpoint wasn't sent in time.
+  `client.runs.checkpoints(run_id)` and `client.runs.register_checkpoint(run_id, checkpoint_id, ...)` call the routes
+  directly. The register route and `model` on create need the API release after 1.18.0.
+
 ## 0.25.0 — 2026-12-08
 
 For Kaimei API 1.18.0: sweeps, versioned artifacts, large files in object storage and checkpoint filmstrips, and
