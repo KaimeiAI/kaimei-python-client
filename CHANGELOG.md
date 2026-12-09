@@ -64,7 +64,7 @@ every request; an older API ignores that, and every call works against it as wit
   directly. The register route and `model` on create need the API release after 1.18.0.
 
 
-## 0.25.0 — 2026-12-08
+## 0.25.0 — 2026-12-09
 
 For Kaimei API 1.18.0: sweeps, versioned artifacts, large files in object storage and checkpoint filmstrips, and
 fixes from the training showcase. Against an older API every call works as it did; the new features say once that
