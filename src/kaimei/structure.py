@@ -721,7 +721,8 @@ def extract_structure(
     """Read a fitted estimator into a spec plus the tensors to upload as binary.
 
     ``via`` picks the route. ``"native"`` uses Kaimei's own readers (linear models, MLPs, trees and models made
-    of them, dense and convolutional networks). ``"onnx"`` converts the model to ONNX in memory, here, and reads
+    of them, dense and convolutional networks, and a Flax NNX module's layers, which are drawn, never run: see
+    :mod:`kaimei.nnx_reader`). ``"onnx"`` converts the model to ONNX in memory, here, and reads
     that as a graph of operators: this is the route for recurrent networks, transformers, models with several
     inputs, and the scikit-learn estimators with no reader of their own. It needs ``onnx``, and the converter
     for the framework (``torch``'s own exporter, ``skl2onnx``, ``tf2onnx``). ``"auto"`` (the default) uses the
@@ -770,7 +771,9 @@ def extract_structure(
 
     ``input_shape`` is the image size in the framework's own order: ``(channels, height,
     width)`` for PyTorch (required for convolutional modules), ``(height, width, channels)``
-    for Keras (read from the model when built). ``preprocess`` prepends a per-channel
+    for Keras (read from the model when built). For a JAX model it is one example's shape, without the
+    batch axis (``(height, width, channels)`` for a picture): without ``sample``, it is converted for an
+    all-zero example of that shape, or of one row of ``feature_names``. ``preprocess`` prepends a per-channel
     ``normalize`` layer, e.g. ``{"mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]}``
     for a torchvision model that expects ``Normalize`` on ``[0, 1]`` pixels.
 
@@ -1651,6 +1654,8 @@ _FRAMEWORK_MODULES = {
     "xgboost": "xgboost",
     "lightgbm": "lightgbm",
     "catboost": "catboost",
+    "flax": "flax",
+    "jax": "jax",
 }
 
 
@@ -1736,6 +1741,10 @@ def _names_it_was_fitted_on(estimator: Any) -> Optional[Sequence[str]]:
 def _checked(spec: Dict[str, Any], estimator: Any, check_rows: Any = None) -> Dict[str, Any]:
     """Only a spec that gives the estimator's own numbers may run. Otherwise it is drawn, not run."""
     spec["reader"] = READER
+    if _is_nnx_module(estimator):
+        # Drawn whatever it holds: what an NNX module does between its layers is code, not attributes (nnx_reader).
+        spec["approximate"] = True
+        return spec
     names = [str(name) for name in spec.get("feature_names") or []]
     own = rows_to_check(check_rows, names)
     if _is_keras_model(estimator) or _is_torch_module(estimator):
@@ -1858,7 +1867,7 @@ def _read_estimator(
             except StructureError:
                 continue
         if inferred is None:
-            if any(_is_keras_model(item) or _is_torch_module(item) for item in candidates):
+            if any(_is_keras_model(item) or _is_torch_module(item) or _is_nnx_module(item) for item in candidates):
                 inferred = []
             else:
                 raise StructureError(
@@ -1912,6 +1921,10 @@ def _direct_spec(
     preprocess: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Convert ``estimator`` if it already has a known fitted shape. No unwrapping."""
+    if _is_nnx_module(estimator):
+        from .nnx_reader import nnx_to_spec
+
+        return nnx_to_spec(estimator, names, task, framework, input_shape, preprocess)
     if _is_pipeline(estimator):
         return _pipeline_to_spec(estimator, names, task, framework)
     if hasattr(estimator, "coefs_") and hasattr(estimator, "intercepts_"):
@@ -2060,6 +2073,7 @@ def _has_known_shape(obj: Any) -> bool:
         or hasattr(obj, "feature_importances_")
         or _is_keras_model(obj)
         or _is_torch_module(obj)
+        or _is_nnx_module(obj)
         or _is_pipeline(obj)
     )
 
@@ -2569,6 +2583,13 @@ _TORCH_PACKAGES = ("torch", "torchvision", "torchaudio", "torchtext")
 def _is_torch_module(estimator: Any) -> bool:
     package = str(estimator.__class__.__module__ or "").split(".")[0]
     return package in _TORCH_PACKAGES or hasattr(estimator, "named_parameters") and hasattr(estimator, "forward")
+
+
+def _is_nnx_module(estimator: Any) -> bool:
+    """A Flax NNX module, read by :mod:`kaimei.nnx_reader` (Flax is not imported to tell)."""
+    from .nnx_reader import is_nnx_module
+
+    return is_nnx_module(estimator)
 
 
 class _Unsupported(Exception):

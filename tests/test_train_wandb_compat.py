@@ -71,9 +71,12 @@ W_AND_B_SCRIPT = """
     wandb.log({"chart": wandb.plot.line_series(xs=[0, 1], ys=[[1, 2]])})
     wandb.alert(title="AUC is low", text="val/auc under 0.9", level=wandb.AlertLevel.WARN)
     wandb.summary["best_auc"] = 0.9
+    import os, pathlib
+    weights = pathlib.Path(os.environ["KAIMEI_DIR"]).parent / "model.pt"
+    weights.write_bytes(b"weights")
     artifact = wandb.Artifact("model", type="model")
-    artifact.add_file("model.pt")
-    run.log_artifact(artifact)
+    artifact.add_file(str(weights))
+    run.log_artifact(artifact, aliases=["best"])
     wandb.save("*.pt")
     print("RUN", run.id, wandb.run.name, wandb.run.url)
     wandb.finish()
@@ -112,7 +115,10 @@ def test_an_unmodified_wandb_script_lands_in_kaimei(fake, tmp_path: Path) -> Non
     assert alert["detector"] == "custom" and alert["severity"] == "medium" and alert["title"] == "AUC is low"
     warned = [line for line in out.stderr.splitlines() if "isn't supported by kaimei.compat.wandb" in line]
     assert len(warned) == len(set(warned)) and any("Video" in line for line in warned) and any("save" in line for line in warned)
-    assert any("Artifact" in line for line in warned) and any("plot" in line for line in warned)
+    assert any("plot" in line for line in warned) and not any("Artifact" in line for line in warned)
+    [version] = list(fake.artifact_versions.values())
+    assert version["status"] == "ready" and [e["path"] for e in version["manifest"]] == ["model.pt"]
+    assert version["aliases"] == ["latest", "best"] and version["run"] == stored["id"]
 
 
 def test_install_catches_the_hugging_face_trainer(fake, tmp_path: Path, shim, monkeypatch) -> None:
@@ -185,7 +191,7 @@ def test_unsupported_calls_warn_once_and_never_raise(fake, tmp_path: Path, shim,
         shim.finish()
     messages = [r.getMessage() for r in caplog.records]
     assert sum("wandb.save isn't supported" in m for m in messages) == 1
-    assert sum("wandb.use_artifact isn't supported" in m for m in messages) == 1
+    assert sum("can't use artifact data:latest" in m for m in messages) == 1  # an artifact Kaimei doesn't have
     assert sum("wandb.log was called before wandb.init()" in m for m in messages) == 1
     assert fake.runs and list(fake.runs.values())[0]["status"] == "finished"
 

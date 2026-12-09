@@ -1,5 +1,8 @@
 """Images, text and tables logged with a run. Each becomes a run file (``POST /v1/runs/{id}/files``) under the key
-it was logged as, at its step. Encoding happens on the journal thread, not in ``log``."""
+it was logged as, at its step. Encoding happens on the journal thread, not in ``log``.
+
+A file over 16 MB (up to 5 GB), or any file whose ``upload`` is ``"object"``, goes straight to the API's object
+storage instead (``POST /v1/runs/{id}/files/uploads``); an API without it keeps the 16 MB rule."""
 
 from __future__ import annotations
 
@@ -10,10 +13,14 @@ import zlib
 from pathlib import Path
 from typing import Any, List, Optional, Sequence, Tuple
 
-from ._util import json_safe
+from ._util import json_safe, log
 
-#: The API takes run files up to 16 MB.
+#: The API takes run files up to 16 MB in one request.
 MAX_FILE_BYTES = 16 * 1024 * 1024
+#: With object storage, a file goes there in one PUT, up to 5 GB.
+MAX_OBJECT_BYTES = 5_000_000_000
+#: ``auto``: over 16 MB to object storage, the rest to the API; ``object``: to object storage whatever its size.
+UPLOADS = ("auto", "object")
 
 
 class Media:
@@ -21,6 +28,8 @@ class Media:
     ``artifact``, ``other``)."""
 
     kind = "other"
+    #: Where the file goes: ``"auto"`` (object storage over 16 MB) or ``"object"`` (object storage always).
+    upload = "auto"
 
     def encode(self) -> Tuple[bytes, str, str]:
         """``(content, file extension, content type)``."""
@@ -161,16 +170,31 @@ def png(pixels: Any) -> bytes:
 
 
 class RawFile(Media):
-    """Bytes attached as a run file of any kind (a code diff, a package list)."""
+    """Bytes attached as a run file of any kind (a code diff, a package list, model weights):
+    ``run.log({"weights/final": RawFile(data, kind="artifact", extension=".pt", upload="object")})``.
 
-    def __init__(self, content: bytes, kind: str = "other", extension: str = ".bin", content_type: str = "") -> None:
+    ``upload="object"`` sends it to the API's object storage whatever its size; the default, ``"auto"``, does so only
+    over 16 MB. Up to 5 GB either way."""
+
+    def __init__(
+        self,
+        content: bytes,
+        kind: str = "other",
+        extension: str = ".bin",
+        content_type: str = "",
+        upload: str = "auto",
+    ) -> None:
         self.content = content
         self.kind = kind
         self.extension = extension
         self.content_type = content_type or "application/octet-stream"
+        if upload not in UPLOADS:
+            log.warning("Kaimei: RawFile(upload=%r) is not one of %s; sending it as \"auto\".", upload, UPLOADS)
+            upload = "auto"
+        self.upload = upload
 
     def encode(self) -> Tuple[bytes, str, str]:
         return self.content, self.extension, self.content_type
 
 
-__all__ = ["Image", "MAX_FILE_BYTES", "Media", "RawFile", "Table", "Text", "png"]
+__all__ = ["Image", "MAX_FILE_BYTES", "MAX_OBJECT_BYTES", "Media", "RawFile", "Table", "Text", "png"]

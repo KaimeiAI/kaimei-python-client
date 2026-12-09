@@ -6,6 +6,7 @@ holding one writer's records:
 - ``manifest.json``: the run id, the writer id and the body that creates the run in Kaimei;
 - ``seg-000001.kmj``, ``seg-000002.kmj``, …: append-only segment files of records;
 - ``files/``: images, text, tables and code attached to the run;
+- ``artifacts/``: the files of artifacts logged with the run, one copy per SHA-256 (see :mod:`kaimei.train.artifacts`);
 - ``upload.json``, ``acks.log``: how far the uploader got (see :mod:`kaimei.train.uploader`);
 - ``writer.lock``, ``upload.lock``: kept fresh by the processes writing and uploading.
 
@@ -55,10 +56,16 @@ T_CHECKPOINT = 16
 T_PROBE_SET = 17
 T_PROBE_RESULTS = 18
 UNDERSTANDING = frozenset({T_CHECKPOINT, T_PROBE_SET, T_PROBE_RESULTS})
-#: A landscape (contract §7), sent by itself to ``POST /v1/runs/{id}/landscapes``. 8, 9 and 11 to 15 are free.
+#: A landscape (contract §7), sent by itself to ``POST /v1/runs/{id}/landscapes``.
 T_LANDSCAPE = 10
-#: Records sent as their own request (PATCH, a file, a landscape, a checkpoint or probe, finish), not in a batch.
-BARRIERS = frozenset({T_PATCH, T_FILE, T_FINISH, T_LANDSCAPE}) | UNDERSTANDING
+#: An artifact version logged (its manifest; the files wait in ``artifacts/``) and an artifact used (contract §16).
+#: 8, 9 and 13 to 15 are free.
+T_ARTIFACT = 11
+T_ARTIFACT_USE = 12
+ARTIFACT_RECORDS = frozenset({T_ARTIFACT, T_ARTIFACT_USE})
+#: Records sent as their own request (PATCH, a file, a landscape, a checkpoint or probe, an artifact, finish), not in
+#: a batch.
+BARRIERS = frozenset({T_PATCH, T_FILE, T_FINISH, T_LANDSCAPE}) | UNDERSTANDING | ARTIFACT_RECORDS
 TYPE_NAMES = {
     T_SCALARS: "scalars",
     T_DISTS: "distributions",
@@ -71,6 +78,8 @@ TYPE_NAMES = {
     T_PROBE_SET: "probe_set",
     T_PROBE_RESULTS: "probe_results",
     T_LANDSCAPE: "landscape",
+    T_ARTIFACT: "artifact",
+    T_ARTIFACT_USE: "artifact_use",
 }
 
 F_ZLIB = 1
@@ -457,6 +466,7 @@ def find_journals(root: Path) -> List[Path]:
 
 
 __all__ = [
+    "ARTIFACT_RECORDS",
     "BARRIERS",
     "Entry",
     "FILES_DIR",
@@ -466,6 +476,8 @@ __all__ = [
     "Position",
     "Record",
     "START",
+    "T_ARTIFACT",
+    "T_ARTIFACT_USE",
     "T_CHECKPOINT",
     "T_DISTS",
     "T_FILE",
