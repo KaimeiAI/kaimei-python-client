@@ -1087,7 +1087,9 @@ class Run(Listener):
         is the run's and ``description`` names the run and step; with ``link`` (default) the run is linked to it.
 
         Kaimei has to be able to run the checkpoint, so record it with ``run.checkpoint(model, upload="structure")``:
-        the default ``upload="auto"`` summarises the weights, and Kaimei refuses it (``checkpoint_not_runnable``).
+        the default ``upload="auto"`` summarises the weights, and Kaimei refuses it (``checkpoint_not_runnable``). Give a
+        classifier's task too (``structure={"task": "multiclass_classification"}``): read without it, a model is taken
+        for a regression, Kaimei's run of it doesn't match its own answers, and it is refused the same way.
 
         Unlike logging, this asks Kaimei now. It first waits, up to ``timeout`` seconds, for the uploader to have sent
         the checkpoint and its structure (a ``sync="after"`` run sends them when it finishes, so call this after

@@ -3,7 +3,7 @@
 ## 0.27.0 — 2026-12-09
 
 For Kaimei API 1.20.0, which dates its versions. The client asks for the version it is written for, `2026-12-09`, with
-every request; an older API ignores that, and every call works against it as with 0.25.0.
+every request; an older API ignores that, and every call works against it as with 0.26.0.
 
 ### Added
 
@@ -44,7 +44,12 @@ every request; an older API ignores that, and every call works against it as wit
 - An error's `request_id` is read from its body (`error.request_id`, API 1.20.0) when the `X-Request-Id` header is
   missing, as when a proxy drops it.
 
-### Training: runs linked to registered models
+## 0.26.0 — 2026-12-09
+
+For Kaimei API 1.19.0: training runs linked to registered models. Against an older API, `kaimei.init(model=)` links the
+run with a `PATCH` instead and `run.register_checkpoint` is refused, as the API lacks the route.
+
+### Added
 
 - **Runs linked to registered models.** `kaimei.init(..., model="credit-risk")` (a slug, an id or a model object)
   links the run when it is created: `model` goes in the create body the journal keeps, so `sync="after"`, offline
@@ -57,12 +62,12 @@ every request; an older API ignores that, and every call works against it as wit
   it: listed, counted in the plan's models and kept when the run is deleted, linked to the run by default. It waits
   (`timeout=120`) for the uploader to have sent the checkpoint and its structure; a `sync="after"` run sends them when
   it finishes, so it is called after `run.finish()` there. Kaimei must be able to run the checkpoint, so record it
-  with `upload="structure"`; one recorded with the default `upload="auto"` has its weights summarised and is refused
-  (`checkpoint_not_runnable`). Unlike logging it raises: the API's refusal as a `KaimeiError` with its `code`, and
+  with `upload="structure"` (and a classifier's task, `structure={"task": ...}`, or it is read as a regression that
+  doesn't match the model's own answers); one recorded with the default `upload="auto"` has its weights summarised and
+  is refused (`checkpoint_not_runnable`). Unlike logging it raises: the API's refusal as a `KaimeiError` with its `code`, and
   `RuntimeError` offline, without an API key, or when the checkpoint wasn't sent in time.
   `client.runs.checkpoints(run_id)` and `client.runs.register_checkpoint(run_id, checkpoint_id, ...)` call the routes
-  directly. The register route and `model` on create need the API release after 1.18.0.
-
+  directly. The register route needs API 1.19.0.
 
 ## 0.25.0 — 2026-12-09
 
