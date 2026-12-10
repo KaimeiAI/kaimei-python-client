@@ -30,7 +30,7 @@ IDEMPOTENT_METHODS = {"GET", "HEAD", "OPTIONS"}
 #: Failures that happen before a request reaches the server, so any method can be retried.
 NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 IDEMPOTENCY_HEADER = "Idempotency-Key"
-#: The dated API version this client is written for (Kaimei API 1.19.0). It is sent with every request, so the client
+#: The dated API version this client is written for (Kaimei API 1.20.0). It is sent with every request, so the client
 #: is answered the same way whatever version its workspace is pinned to; ``Kaimei(api_version=...)`` asks for another,
 #: and ``api_version=None`` sends none, so the workspace's own is used.
 API_VERSION = "2026-12-09"
@@ -75,7 +75,7 @@ class Transport:
             headers.update(extra_headers)
         self._client = httpx.Client(base_url=self.base_url, timeout=timeout, headers=headers)
         #: The dated version the latest answer that named one was given under (its ``Kaimei-Version``), on any
-        #: thread. None until then, and always from an API before 1.19.0.
+        #: thread. None until then, and always from an API before 1.20.0.
         self.answered_version: Optional[str] = None
         #: The paths on which this server has answered with the Idempotency-Key it was sent. Only a POST to one of
         #: them is retried after a timeout: a server ignores the key on a route that doesn't take it (any route

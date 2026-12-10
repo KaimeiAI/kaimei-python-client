@@ -1,4 +1,4 @@
-"""0.26.0, for Kaimei API 1.19.0 (the API contract): dated versions, request ids in error bodies, envelopes, deleting
+"""0.27.0, for Kaimei API 1.20.0 (the API contract): dated versions, request ids in error bodies, envelopes, deleting
 a prediction, test traffic, model aliases, appended reference rows and sorting models."""
 
 from __future__ import annotations

@@ -14,7 +14,7 @@ class Projects(Resource):
         self, project: str, *, include: Optional[str] = None, environment: Optional[str] = None
     ) -> APIObject:
         """A project. ``include="summary"`` adds activity, traffic and alert roll-ups, of ``environment``'s traffic
-        (``"live"``, ``"test"`` or ``"all"``, Kaimei API 1.19.0; left out, the caller's own kind of key)."""
+        (``"live"``, ``"test"`` or ``"all"``, Kaimei API 1.20.0; left out, the caller's own kind of key)."""
         return self._get(f"/v1/projects/{project}", compact({"include": include, "environment": environment}) or None)
 
     def list(
@@ -27,7 +27,7 @@ class Projects(Resource):
         environment: Optional[str] = None,
     ) -> Page:
         """Projects. ``include="summary"`` adds each project's roll-up (models, traffic, alerts), of
-        ``environment``'s traffic (``"live"``, ``"test"`` or ``"all"``, Kaimei API 1.19.0)."""
+        ``environment``'s traffic (``"live"``, ``"test"`` or ``"all"``, Kaimei API 1.20.0)."""
         return self._page(
             "/v1/projects",
             compact({"q": q, "include": include, "limit": limit, "offset": offset, "environment": environment}),
@@ -40,7 +40,7 @@ class Projects(Resource):
     def overview(self, project: str, *, environment: Optional[str] = None) -> APIObject:
         """The project dashboard: 30-day activity, per-model traffic and drift, open alerts, the
         feature × model attribution matrix, and recent analyses and explanations. ``environment`` is the traffic
-        read: ``"live"``, ``"test"`` or ``"all"`` (Kaimei API 1.19.0); left out, the caller's own kind of key."""
+        read: ``"live"``, ``"test"`` or ``"all"`` (Kaimei API 1.20.0); left out, the caller's own kind of key."""
         return self._get(f"/v1/projects/{project}/overview", compact({"environment": environment}) or None)
 
     def update(self, project: str, **fields):

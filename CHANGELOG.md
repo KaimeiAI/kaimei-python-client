@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.26.0 — 2026-12-09
+## 0.27.0 — 2026-12-09
 
-For Kaimei API 1.19.0, which dates its versions. The client asks for the version it is written for, `2026-12-09`, with
+For Kaimei API 1.20.0, which dates its versions. The client asks for the version it is written for, `2026-12-09`, with
 every request; an older API ignores that, and every call works against it as with 0.25.0.
 
 ### Added
@@ -39,9 +39,9 @@ every request; an older API ignores that, and every call works against it as wit
   instead of an empty page: an analysis `status`, an explanation `method`, an insight `type` or `severity`, a
   prediction `source` and an invitation `status`. The client itself sends only values the API knows.
 - `models.upload_reference_data(..., mode="append")` sends the rows to `POST /v1/models/{model}/reference-data/rows`,
-  as `PUT` with `mode="append"` is deprecated in 1.19.0; against an API without that route it sends the `PUT` as
+  as `PUT` with `mode="append"` is deprecated in 1.20.0; against an API without that route it sends the `PUT` as
   before. Uploading a model's reference data in pieces appends this way.
-- An error's `request_id` is read from its body (`error.request_id`, API 1.19.0) when the `X-Request-Id` header is
+- An error's `request_id` is read from its body (`error.request_id`, API 1.20.0) when the `X-Request-Id` header is
   missing, as when a proxy drops it.
 
 ### Training: runs linked to registered models

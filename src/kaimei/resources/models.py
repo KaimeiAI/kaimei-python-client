@@ -176,7 +176,7 @@ class Models(Resource):
         sort: Optional[str] = None,
     ) -> Page:
         """A page of models. ``sort`` is ``"-updated_at"`` (the API's default: last changed first),
-        ``"created_at"``, ``"-created_at"``, ``"name"`` or ``"-name"`` (Kaimei API 1.19.0)."""
+        ``"created_at"``, ``"-created_at"``, ``"name"`` or ``"-name"`` (Kaimei API 1.20.0)."""
         return self._page(
             "/v1/models",
             {
@@ -233,7 +233,7 @@ class Models(Resource):
     def delete_version(self, model: str, version: str):
         return self._delete(f"/v1/models/{model}/versions/{version}")
 
-    # --- aliases (Kaimei API 1.19.0) ---
+    # --- aliases (Kaimei API 1.20.0) ---
 
     def aliases(self, model: str) -> Page:
         """The aliases of a model's lineage (its versions), such as ``prod`` or ``staging``, each with the version
@@ -262,7 +262,7 @@ class Models(Resource):
 
     def stats(self, model: str, *, days: int = 30, environment: Optional[str] = None):
         """Usage and behaviour over the last ``days``. ``environment`` is the traffic read: ``"live"``, ``"test"``
-        or ``"all"`` (Kaimei API 1.19.0); left out, that of the caller's own kind of key. The same holds for every
+        or ``"all"`` (Kaimei API 1.20.0); left out, that of the caller's own kind of key. The same holds for every
         read of logged traffic below that takes it."""
         return self._get(f"/v1/models/{model}/stats", {"days": days, "environment": environment})
 
@@ -478,7 +478,7 @@ class Models(Resource):
         Nothing is run and nothing is stored, so a key that only reads can call it. A model whose inputs are
         not all single values (a picture, a text, a series) answers ``422``. ``environment`` is the logged traffic
         ``source="predictions"`` and ``prediction_id`` draw on: ``"live"``, ``"test"`` or ``"all"`` (Kaimei API
-        1.19.0).
+        1.20.0).
         """
         if (input is None) == (prediction_id is None):
             raise ValueError("Pass either input (the case's inputs) or prediction_id (a logged prediction).")
@@ -576,7 +576,7 @@ class Models(Resource):
         hourly and daily allowances of its own and is refused once the month's analyses are used up.
         To see why the two answer a row as they do, explain that row with each (``client.explanations.create``).
         With ``source="predictions"``, ``environment`` is whose logged traffic: ``"live"``, ``"test"`` or ``"all"``
-        (Kaimei API 1.19.0).
+        (Kaimei API 1.20.0).
         """
         return self._get(
             f"/v1/models/{model}/comparison",
@@ -640,7 +640,7 @@ class Models(Resource):
         """Store a model's reference data: ``rows`` (and their ``labels``) in place of what it has, or with
         ``mode="append"`` after it.
 
-        Appending goes to ``POST /v1/models/{model}/reference-data/rows`` (Kaimei API 1.19.0), as ``PUT`` with
+        Appending goes to ``POST /v1/models/{model}/reference-data/rows`` (Kaimei API 1.20.0), as ``PUT`` with
         ``mode="append"`` is deprecated there; an API without that route is sent the ``PUT``.
         """
         if mode == "append":
@@ -658,7 +658,7 @@ class Models(Resource):
             try:
                 return self._post(f"/v1/models/{model}/reference-data/rows", body)
             except KaimeiError as exc:
-                # An API before 1.19.0 has no such route (a 404 or 405 with no code, unlike a missing model's):
+                # An API before 1.20.0 has no such route (a 404 or 405 with no code, unlike a missing model's):
                 # nothing was stored, so append the old way, and send the next pieces straight there.
                 if exc.status_code not in (404, 405) or exc.code:
                     raise

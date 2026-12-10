@@ -36,7 +36,7 @@ from .resources.sweeps import Sweeps
 if TYPE_CHECKING:
     from .logger import BackgroundLogger
 
-__version__ = "0.26.0"
+__version__ = "0.27.0"
 
 
 class Kaimei:
@@ -62,7 +62,7 @@ class Kaimei:
     (``kaimei.API_VERSION``, sent as ``Kaimei-Version``), so it is answered the same way
     whatever version its workspace is pinned to. ``api_version="2026-12-08"`` asks for another;
     ``api_version=None`` sends none, and the workspace's pinned version answers. An API before
-    1.19.0 ignores it.
+    1.20.0 ignores it.
     """
 
     def __init__(
@@ -125,7 +125,7 @@ class Kaimei:
     @property
     def last_api_version(self) -> Optional[str]:
         """The dated API version the latest answer was given under, as its ``Kaimei-Version`` header said (Kaimei
-        API 1.19.0). None until an answer names one; with ``api_version=None``, the workspace's pinned version."""
+        API 1.20.0). None until an answer names one; with ``api_version=None``, the workspace's pinned version."""
         return self._transport.answered_version
 
     def use_token(self, token: str) -> None:

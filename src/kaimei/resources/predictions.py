@@ -120,7 +120,7 @@ class Predictions(Resource):
 
     def delete(self, prediction_id: str, *, reason: Optional[str] = None) -> APIObject:
         """Delete a logged prediction with every explanation of it and what was recorded as decided (Kaimei API
-        1.19.0), as ``decisions.delete`` does.
+        1.20.0), as ``decisions.delete`` does.
 
         This cannot be undone. The audit log keeps that it was deleted, by whom, and the ``reason`` you give. A
         prediction under a hold is not deleted: the call raises a conflict error.
@@ -147,7 +147,7 @@ class Predictions(Resource):
         (a page's ``next_cursor``) starts after that page. :meth:`iterate` follows cursors for you.
 
         ``environment`` is whose traffic: ``"live"`` (logged with live keys or by people signed in), ``"test"``
-        (logged with test keys) or ``"all"`` (Kaimei API 1.19.0). Left out, the traffic of the caller's own kind
+        (logged with test keys) or ``"all"`` (Kaimei API 1.20.0). Left out, the traffic of the caller's own kind
         of key."""
         params: Dict[str, Any] = {
             "model": model,

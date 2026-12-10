@@ -28,12 +28,12 @@ class KaimeiError(Exception):
         self.param = param
         self.status_code = status_code
         self.details = details or {}
-        #: The API's ``X-Request-Id`` for the request, to quote when asking for help with it. From API 1.19.0 the
+        #: The API's ``X-Request-Id`` for the request, to quote when asking for help with it. From API 1.20.0 the
         #: error's body carries it too, which is read when a proxy dropped the header.
         self.request_id = request_id
         #: Seconds the API asked the caller to wait before trying again (``Retry-After``), when it said.
         self.retry_after = retry_after
-        #: The dated API version the error was given under (``Kaimei-Version``, API 1.19.0), when it said.
+        #: The dated API version the error was given under (``Kaimei-Version``, API 1.20.0), when it said.
         self.api_version = api_version
 
     def __str__(self) -> str:

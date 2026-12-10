@@ -62,7 +62,7 @@ class Decisions(Resource):
         ``q`` finds decisions whose id starts with the text, whatever its case (API 1.12.0; before it, the text
         anywhere in the id). ``explained=False`` lists the
         decisions that still have no explanation. ``environment`` is ``"live"``, ``"test"`` or ``"all"`` traffic
-        (Kaimei API 1.19.0); left out, that of the caller's own kind of key.
+        (Kaimei API 1.20.0); left out, that of the caller's own kind of key.
         """
         return self._page(
             "/v1/decisions",

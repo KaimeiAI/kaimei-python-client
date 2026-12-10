@@ -1175,7 +1175,7 @@ def test_reference_rows_go_up_in_pieces(monkeypatch):
             pieces.append((sent.get("mode", "replace"), len(sent["rows"]), sent.get("labels")))
             return httpx.Response(200, json={"object": "reference_data", "model_id": "m", "rows": 1, "rejected": 0})
         if request.method == "POST" and request.url.path.endswith("/reference-data/rows"):
-            # API 1.19.0 appends rows on a route of their own.
+            # API 1.20.0 appends rows on a route of their own.
             sent = json.loads(request.content)
             assert "mode" not in sent
             pieces.append(("append", len(sent["rows"]), sent.get("labels")))
