@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.28.1 — 2026-12-11
+
+An artifact's file types, the same on every computer. Works with any Kaimei API, like 0.28.0 (API 1.21.1 adds a
+report's runs-table values, which the console reads).
 
 ### Fixed
 
