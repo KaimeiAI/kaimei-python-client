@@ -21,6 +21,26 @@
   `client.runs.checkpoints(run_id)` and `client.runs.register_checkpoint(run_id, checkpoint_id, ...)` call the routes
   directly. The register route and `model` on create need the API release after 1.18.0.
 
+## 0.25.1 — 2026-12-10
+
+For Kaimei API 1.18.0, like 0.25.0. scikit-learn 1.10 (released 2026-12-09) calibrates a `CalibratedClassifierCV`
+member's probabilities rather than its score, so under it such a model is uploaded drawn, not run: the client's
+check catches the difference. Client 0.26.0, for API 1.19.0, runs it.
+
+### Fixed
+
+- **A trajectory landscape no longer slows training down.** `run.landscape("trajectory")` takes a snapshot of the
+  weights every 10 updates at first, and each one was copied, compared with the first and written to disk on the
+  training thread: ResNet-50 on an RTX 5070 trained 24% slower (115 ms an update instead of 93) until the snapshots
+  thinned out. Now the training thread only starts the copy and a writer thread does the rest. A PyTorch model's
+  weights go to pinned host memory without waiting, the GPU copying them before the next update changes them. The
+  same run trains at 93 ms an update, with the same 33 snapshots. The default schedule also stays under the 3%
+  overhead budget the internals keep to. It doubles its interval when copying the weights costs the training thread
+  more than that. It also doubles when the writer is still busy with the last snapshot; the next snapshot is then
+  taken at the first update after the writer is free, and training does not wait. `every=<steps>` keeps its steps,
+  waiting for the writer if it must. A model with over 1 GiB of weights is copied to ordinary host memory, which the
+  training thread waits for (the default schedule then slows down to stay within the budget).
+
 ## 0.25.0 — 2026-12-09
 
 For Kaimei API 1.18.0: sweeps, versioned artifacts, large files in object storage and checkpoint filmstrips, and
