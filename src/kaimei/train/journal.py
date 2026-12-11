@@ -55,7 +55,10 @@ T_FINISH = 7
 T_CHECKPOINT = 16
 T_PROBE_SET = 17
 T_PROBE_RESULTS = 18
-UNDERSTANDING = frozenset({T_CHECKPOINT, T_PROBE_SET, T_PROBE_RESULTS})
+#: A probe set's embeddings at one evaluation (contract §20): a JSON header, and the values as little-endian
+#: float16 in the record's binary part.
+T_PROBE_EMBEDDINGS = 19
+UNDERSTANDING = frozenset({T_CHECKPOINT, T_PROBE_SET, T_PROBE_RESULTS, T_PROBE_EMBEDDINGS})
 #: A landscape (contract §7), sent by itself to ``POST /v1/runs/{id}/landscapes``.
 T_LANDSCAPE = 10
 #: An artifact version logged (its manifest; the files wait in ``artifacts/``) and an artifact used (contract §16).
@@ -77,6 +80,7 @@ TYPE_NAMES = {
     T_CHECKPOINT: "checkpoint",
     T_PROBE_SET: "probe_set",
     T_PROBE_RESULTS: "probe_results",
+    T_PROBE_EMBEDDINGS: "probe_embeddings",
     T_LANDSCAPE: "landscape",
     T_ARTIFACT: "artifact",
     T_ARTIFACT_USE: "artifact_use",
@@ -486,6 +490,7 @@ __all__ = [
     "T_LANDSCAPE",
     "T_MATRIX",
     "T_PATCH",
+    "T_PROBE_EMBEDDINGS",
     "T_PROBE_RESULTS",
     "T_PROBE_SET",
     "T_SCALARS",

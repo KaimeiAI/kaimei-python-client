@@ -10,7 +10,8 @@
 ``train/loss``, ``learning_rate`` → ``opt/lr``, ``grad_norm`` → ``opt/grad_norm``, ``epoch`` → ``axis/epoch``,
 ``eval_*`` → ``eval/*``, ``test_*`` → ``test/*``; the end-of-training figures (``train_runtime``, ``total_flos``,
 the average ``train_loss``) go to the summary. The training arguments and model config become the run's config
-(tokens masked), the model its module tree. A stop asked for in the dashboard sets ``should_training_stop``.
+(tokens masked), the model its module tree, the trainer's ``max_steps`` the run's expected length (unless you gave
+one). A stop asked for in the dashboard sets ``should_training_stop``.
 """
 
 from __future__ import annotations
@@ -86,6 +87,8 @@ def callback_class() -> Any:
                     self._participant = participate(model, self._options)
                 return control
             run._advance_step(int(state.global_step), driver=DRIVER)
+            # The run's length: the trainer's own count of its optimizer steps (unless the run was given one).
+            run._expect_steps(getattr(state, "max_steps", None) or 0)
             run._patch({"environment": {"framework": "transformers"}})
             try:
                 run.config.update(json_safe(args.to_dict()))

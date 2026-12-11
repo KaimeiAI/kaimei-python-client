@@ -21,7 +21,15 @@ from typing import Any, Dict, List, Optional, Union
 
 from .._util import log, warn_once
 from .data import EvalSet, fixed_batches
-from .methods import STEP_MULTIPLES, compute, noise_scale, probe_key, step_probe, top_eigenvalues
+from .methods import (
+    STEP_MULTIPLES,
+    compute,
+    noise_scale,
+    probe_key,
+    step_probe,
+    top_eigenvalues,
+    zoom_levels,
+)
 from .models import Model, TorchModel, as_model
 from .snapshots import Snapshots
 
@@ -63,7 +71,13 @@ class Job:
             layers=self.options.pop("layers", None),
             jac=self.options.pop("jac", None),
             hessp=self.options.pop("hessp", None),
+            batchnorm=self.options.pop("batchnorm", "batch"),
         )
+        learn = getattr(self.model, "learn", None)
+        if callable(learn):
+            learn(job.model for job in scheduler.jobs)  # which batch-norm layers the run's other jobs saw frozen
+        if kind in ("pca-plane", "random-plane"):
+            zoom_levels(self.options.get("levels"), kind)  # a wrong levels= is heard of now, not when the run ends
         data = self.options.pop("data", None)
         self.seed = int(self.options.pop("seed", 0))
         batches = int(self.options.pop("batches", 4))
@@ -260,6 +274,13 @@ class Scheduler:
             self.jobs.append(job)
         if kind == "pca-plane" and job.snap_every is not None or isinstance(every, int):
             self._hook_steps(job)
+        elif every is not None or at is not None:
+            # A job computed later follows its optimizer's steps too, to know which batch-norm layers are frozen in
+            # training when it is computed in another mode (see TorchModel.remember).
+            try:
+                self._hook_steps(job)
+            except Exception:  # noqa: BLE001 - a PyTorch without optimizer hooks: the job goes by the model's mode
+                log.debug("Kaimei: no optimizer hooks for a landscape job", exc_info=True)
         if every is None and at is None:
             return job.run_now(self.step_now())
         return job
@@ -308,6 +329,11 @@ class Scheduler:
             try:
                 if not self._owns(job, optimizer):
                     continue
+                remember = getattr(job.model, "remember", None)
+                if callable(remember):
+                    # At its optimizer's step the model is as it trains: which batch-norm layers are frozen is noted
+                    # for a landscape computed when the model is in another mode (an epoch's end, the run's).
+                    remember()
                 n = self._counts.get(id(job), 0) + 1
                 self._counts[id(job)] = n
                 if job.kind == "pca-plane":

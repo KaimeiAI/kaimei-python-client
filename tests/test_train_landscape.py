@@ -366,8 +366,12 @@ def test_run_landscape_on_schedules_and_at_the_end(tmp_path: Path) -> None:
     assert [b["kind"] for b in landscapes] == ["random-plane", "pca-plane", "line"]
     pca = landscapes[1]
     assert pca["center_step"] == 20 and len(pca["trajectory"]) >= 5 and pca["normalization"] == "pca"
-    assert pca["trajectory"][0]["step"] == 0 and pca["trajectory"][-1] == {"step": 20, "x": 0.0, "y": 0.0, "loss": pytest.approx(pca["trajectory"][-1]["loss"])}
+    # (A network's path leaves its plane: every point has its coordinate along the third direction, and the final
+    # point, the origin, has 0.)
+    assert pca["trajectory"][0]["step"] == 0 and pca["trajectory"][-1] == {"step": 20, "x": 0.0, "y": 0.0, "z": 0.0, "loss": pytest.approx(pca["trajectory"][-1]["loss"])}
     assert sum(pca["explained_variance"]) <= 1 + 1e-9 and pca["explained_variance"][0] >= pca["explained_variance"][1]
+    assert len(pca["explained_variance"]) == 3 and pca["explained_variance"][1] >= pca["explained_variance"][2] > 0
+    assert pca["stats"]["levels"] == 1 + len(pca["insets"]) and "batchnorm" not in pca["stats"]
     line = landscapes[2]["line"]
     assert line["from_step"] == 0 and line["to_step"] == 20 and len(line["alpha"]) == 51
     timed = [e for e in journal["events"] if e["kind"] == "custom" and e["payload"].get("name") == "landscape"]

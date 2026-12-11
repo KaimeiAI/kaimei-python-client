@@ -10,8 +10,8 @@
 ``kaimei.autolog()`` adds it to every ``learn``. Whatever SB3 records (``rollout/ep_rew_mean``,
 ``rollout/ep_len_mean``, ``train/loss``, ``train/policy_gradient_loss``, ``train/value_loss``,
 ``train/entropy_loss``, ``train/approx_kl``, ``time/fps`` and the rest) is logged at the number of environment steps
-taken, which is the run's step. The policy network becomes the module tree. A stop asked for in the dashboard ends
-``learn`` at the next step.
+taken, which is the run's step. The policy network becomes the module tree, and ``learn``'s ``total_timesteps`` the
+run's expected length (unless you gave one). A stop asked for in the dashboard ends ``learn`` at the next step.
 """
 
 from __future__ import annotations
@@ -64,6 +64,10 @@ def classes() -> Dict[str, Any]:
             if run is None:
                 return
             run._advance_step(int(self.num_timesteps), driver=DRIVER)
+            # The environment steps learn() was asked for are the run's expected length (they are its steps), unless
+            # it was given one: counted from the model's first step when learn() goes on from an earlier one.
+            asked = (self.locals or {}).get("total_timesteps") or getattr(self.model, "_total_timesteps", None)
+            run._expect_steps(asked or 0)
             run._patch({"environment": {"framework": "stable-baselines3"}})
             config: Dict[str, Any] = {"algorithm": type(self.model).__name__}
             for name, value in vars(self.model).items():

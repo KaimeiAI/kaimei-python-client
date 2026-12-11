@@ -9,18 +9,33 @@
 ``kaimei.autolog()`` adds it to every ``fit`` of ``CatBoost``, ``CatBoostClassifier``, ``CatBoostRegressor`` and
 ``CatBoostRanker``. Each iteration logs the learn metrics as ``train/<metric>`` and the evaluation set's as
 ``valid/<metric>`` (several sets keep their names). A stop asked for in the dashboard ends training after the
-iteration. CatBoost runs callbacks on CPU training only.
+iteration. Under ``autolog`` the iterations the model was made with are the run's expected length, unless you gave
+one. CatBoost runs callbacks on CPU training only.
 """
 
 from __future__ import annotations
 
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
-from . import Patches, as_list, end_run, ensure_run, eval_prefixes, with_argument
+from . import Patches, argument, as_list, end_run, ensure_run, eval_prefixes, with_argument
 
 _patches = Patches()
 DRIVER = "catboost"
+
+
+def _iterations(model: Any) -> Optional[int]:
+    """The iterations ``model`` was asked for, under any of CatBoost's names for them; None when it was asked for
+    none (it then trains its default number)."""
+    try:
+        params = model.get_params()
+    except Exception:  # noqa: BLE001
+        return None
+    for name in ("iterations", "num_boost_round", "n_estimators", "num_trees"):
+        value = params.get(name)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return None
 
 
 class KaimeiCallback:
@@ -88,6 +103,10 @@ def enable(module: str) -> None:
                 call_args, call_kwargs = with_argument(original, call_args, kwargs, "callbacks", add)
             except Exception:  # noqa: BLE001
                 pass
+            if run is not None and argument(original, call_args, call_kwargs, "init_model") is None:
+                # The iterations asked for are the run's expected length (an iteration is a step), unless it was
+                # given one. A model left at CatBoost's default number, or going on from another model, says none.
+                run._expect_steps(_iterations(self) or 0)
             try:
                 result = original(*call_args, **call_kwargs)
             except BaseException as exc:

@@ -2,6 +2,56 @@
 
 ## Unreleased
 
+For the Training Studio (contract §18, §20, §22). Any API works: an older one keeps a plane's grid and leaves its
+insets and third coordinate out, shows a run's expected length among its summary values only, and has no route for
+probe embeddings, which the client says once and stops sending.
+
+### Fixed
+
+- **Landscapes of models with batch norm read losses the run never had.** This changes the numbers of every
+  landscape of a PyTorch model with batch norm. A landscape evaluated the model in `eval()` mode, so its batch-norm
+  layers used their running statistics: those of the final weights, while a trajectory's snapshots and a grid's far
+  points have other weights. On a ResNet-18 run a snapshot whose training loss was about 0.9 came out at 1471, and
+  earlier snapshots and half the grid were not finite. A layer that keeps running statistics (batch norm, or
+  instance norm made to track them) is now evaluated on each evaluation batch's own statistics, as it was while the
+  weights were trained, with everything else in evaluation mode (dropout off): `batchnorm="batch"`, the new default
+  of `run.landscape`, `kaimei.train.landscape.calculate`, `as_model` and `kaimei landscape --model`
+  (`--batchnorm`). `batchnorm="running"` is the old behaviour. It holds for every kind (planes, lines, Hessians,
+  sharpness, step probes, the noise scale): all of them evaluate through the same code. A layer you froze (in eval
+  mode while the model trains) stays on its running statistics, as it trains, and so does a batch of one example,
+  which has no statistics of its own. Which layers are frozen is read at the optimizer's steps, so a landscape of a
+  run computed after a validation left the model in eval mode still knows, and a model trained wholly in eval mode
+  is read on its running statistics throughout; a landscape computed outside a run (`calculate`,
+  `kaimei landscape`) goes by the modes the model is in, and takes none as frozen when the whole model is in eval
+  mode (`batchnorm="running"` says otherwise). A loss function that calls `model.eval()` itself still gets the running
+  statistics, and is told so once: leave the mode to the landscape. Each landscape's `stats.batchnorm` says which
+  were used (`"batch"` or `"running"`; absent for a model with no such layer, whose numbers are unchanged). Keras
+  models are evaluated on their moving statistics as before, recorded as `"running"` and said once: Keras takes
+  `training=` for the whole call, so batch statistics would turn dropout on with them. A `SyncBatchNorm` of a
+  distributed job stays on its running statistics too (in training mode it would wait for the other ranks).
+- **A landscape or a probe evaluation un-froze layers.** Both put the model back with `model.train()`, which sets
+  every module to training mode: a layer kept in eval mode inside a training model (frozen batch norm) came back
+  training. Every module's own mode is now put back, beside the parameters and buffers (running means and variances,
+  `num_batches_tracked`), bit for bit. A module in another mode is still asked through its own `train()` first, so
+  one that does more there than keep a flag (a LoRA layer that merges its weights for `eval()`, a layer that caches
+  for evaluation) is left as a training loop leaves it.
+- **A landscape of a model whose `train()` moves its weights left them moved.** A landscape copied the weights back
+  and then called `model.train()`: a loralib-style LoRA layer, merged by the landscape's `eval()`, took its low-rank
+  product out of weights that no longer held it. The modes are now put back first and the weights copied back after,
+  so they are exactly what they were.
+- **Probe sets of a compiled model were never evaluated.** `run.probe(..., model=torch.compile(net))` recorded no
+  evaluation and said nothing: choosing the model asked the compiled module for its truth value, which it answers
+  with its length, and most modules have none. A model only given to `run.watch` got one evaluation and then none.
+  The model is now chosen by whether there is one. With `embed=True` the layer of a compiled or data-parallel model
+  is read by running the module itself for the probe's pass (a compiled module's graphs know nothing of a hook put
+  on later, and replicas each see a part of the batch), and is named without the wrapper (`fc`, not
+  `_orig_mod.fc`).
+- **A landscape computed between two training steps could be recorded as the step's.** At `detail="full"` and
+  `"max"` the hooks `run.watch` arms for a capture step took the first pass they saw: a landscape's own pass (its
+  batch norms now in training mode), its loss and its gradients could become that step's batch-norm drift,
+  per-example losses and gradient noise scale. Kaimei's own passes (landscapes and probe evaluations) are now left
+  out of them, on whichever thread PyTorch runs them (a GPU's backward pass has a thread of its own).
+
 ### Added
 
 - **Runs linked to registered models.** `kaimei.init(..., model="credit-risk")` (a slug, an id or a model object)
@@ -20,6 +70,47 @@
   `RuntimeError` offline, without an API key, or when the checkpoint wasn't sent in time.
   `client.runs.checkpoints(run_id)` and `client.runs.register_checkpoint(run_id, checkpoint_id, ...)` call the routes
   directly. The register route and `model` on create need the API release after 1.18.0.
+- **Zoom levels of a plane.** `run.landscape("trajectory", at="end", levels=2)` (2 is the default; `levels=1` is the
+  single grid as before) adds `insets` to the landscape: finer grids on the same plane and directions, at the same
+  resolution, centred on the final point. Each is sized to hold the last quarter of the snapshots (the next level
+  the last sixteenth) with 35% of room, in the main ranges' proportions, between 1/64 and 1/3 of their span and
+  never past them, and labelled (`"last 25% of the path"`). A path too short for a level, or one that ends where it
+  stands, gets fewer; never an error. `random-plane` takes `levels` too (default 1; inset `i` spans the main ranges
+  over `4**i`). At most 8 insets, and 1,048,576 cells with the grid. `stats.levels` says how many levels a plane has.
+  Also `kaimei landscape --levels N`, and `kaimei.train.landscape.path_zooms`, `range_zooms` and `zoom_levels`. A
+  trajectory plane now takes about twice as long to compute by default.
+- **A trajectory's third coordinate.** When the path has a third principal direction (an eigenvalue above 1e-12 of
+  the total), each trajectory point carries `z`, its coordinate along it, and `explained_variance` three shares.
+  `pca_plane(...)["coords"]` then holds `(x, y, z)`; the grid stays on the first two directions.
+- **Probe embeddings.** `run.probe(examples, labels, embed=True)` records, in the same forward pass as the
+  predictions, what the model's last `nn.Linear` reads for each example; `embed="<module name>"` records that
+  module's output. More than two dimensions are averaged over all but the examples and the features (`[N, T, D]` to
+  `[N, D]`, a convolution's `[N, C, H, W]` or `[N, C, L]` to `[N, C]`: the kind of the layer, or of the last layer
+  in a named block, says where the features are), and a layer wider than 64 is projected to 64 by a fixed
+  Gaussian matrix (seed 0, scaled by 1/√64; `kaimei.train.probes.projection`), the same at every evaluation. The
+  set's first 5,000 examples are sent as 16-bit floats to `POST /v1/runs/{id}/probe-embeddings`, for at most 200
+  evaluations of a run: a journal record of their own (type 19), sent after the evaluation's predictions under an
+  `Idempotency-Key`, compressed, retried like the rest, and by `kaimei sync` for an offline run. On a PyTorch model
+  the layer is read by a forward hook that is on the model only during the probe's own forward pass, and the tensors
+  leave the device on the journal thread. Keras models built from layers (Sequential or functional) answer the layer
+  beside their predictions. A layer that can't be read is said once and the predictions go on; an API without the
+  route is said once, sent no more, and the probe sets stop reading the layer.
+- **A run's expected length.** `kaimei.init(total_steps=N)` and `run.expect(steps=N)` say how many steps the run
+  is to take, for Kaimei's progress and time left. It is the summary value `total_steps`, sent with the next batch
+  and again when it changes. The adapters say it where their framework knows and you have not: Lightning
+  (`trainer.estimated_stepping_batches`, with one optimizer in automatic optimization), Hugging Face
+  (`state.max_steps`), Keras (a fit's batches times its epochs to come, when Keras can count them), XGBoost and
+  CatBoost under `autolog` (the rounds asked for), LightGBM (where its iterations end) and Stable-Baselines3
+  (`total_timesteps`). scikit-learn is left out: its `max_iter` is a cap its fits often stop short of, and their
+  curves are logged after the fit.
+- **`client.runs.story(run_id)`, `client.runs.probe_dynamics(run_id, probe_set=None, examples=None)` and
+  `client.runs.probe_embeddings(run_id, probe_set=None, examples=None)`** read what the console's Studio draws:
+  the story of a run (phases, moments, a headline and a verdict, worked out by Kaimei from the run's own numbers),
+  a probe set's predictions at every evaluation with accuracy, confusion and calibration, and a layer's
+  representations projected on three fixed axes. They need the API release after 1.18.0 (an older one answers
+  404).
+- **`client.runs.delete_landscape(run_id, landscape_id)`** removes a landscape, so one this release computes can
+  take the place of a wrong one on a plan that keeps a single landscape a run (the API release after 1.18.0).
 
 ## 0.25.0 — 2026-12-09
 

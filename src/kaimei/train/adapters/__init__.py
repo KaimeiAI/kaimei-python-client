@@ -298,6 +298,19 @@ def with_argument(
     return args, changed
 
 
+def argument(function: Callable[..., Any], args: Tuple[Any, ...], kwargs: Dict[str, Any], name: str) -> Any:
+    """The value a call gives ``name``: passed by position or keyword, else the function's default; None when it
+    can't be told."""
+    import inspect
+
+    try:
+        bound = inspect.signature(function).bind_partial(*args, **kwargs)
+        bound.apply_defaults()
+        return bound.arguments.get(name)
+    except (TypeError, ValueError):
+        return kwargs.get(name)
+
+
 _TRAIN_NAMES = {"train", "training", "dtrain", "learn"}
 
 
