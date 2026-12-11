@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.28.0 — 2026-12-10
+## 0.28.0 — 2026-12-11
 
 For Kaimei API 1.21.0 and its Training Studio (contract §18, §20, §22). Any API works: an older one keeps a plane's grid and leaves its
 insets and third coordinate out, shows a run's expected length among its summary values only, and has no route for
@@ -96,7 +96,7 @@ probe embeddings, which the client says once and stops sending.
 - **`client.runs.delete_landscape(run_id, landscape_id)`** removes a landscape, so one this release computes can
   take the place of a wrong one on a plan that keeps a single landscape a run (the API release after 1.18.0).
 
-## 0.27.0 — 2026-12-10
+## 0.27.0 — 2026-12-11
 
 For Kaimei API 1.20.0, which dates its versions. The client asks for the version it is written for, `2026-12-09`, with
 every request; an older API ignores that, and every call works against it as with 0.26.0.
@@ -140,7 +140,7 @@ every request; an older API ignores that, and every call works against it as wit
 - An error's `request_id` is read from its body (`error.request_id`, API 1.20.0) when the `X-Request-Id` header is
   missing, as when a proxy drops it.
 
-## 0.26.0 — 2026-12-10
+## 0.26.0 — 2026-12-11
 
 For Kaimei API 1.19.0: training runs linked to registered models. Against an older API, `kaimei.init(model=)` links the
 run with a `PATCH` instead and `run.register_checkpoint` is refused, as the API lacks the route.
