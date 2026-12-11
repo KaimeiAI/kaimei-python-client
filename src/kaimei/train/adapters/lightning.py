@@ -9,11 +9,13 @@
 
 ``kaimei.autolog()`` adds both to every ``Trainer``. Metric names stay as you log them (``val_loss`` is read as
 validation, as ``val/loss`` is); Lightning's ``epoch`` becomes ``axis/epoch``. A stop asked for in the dashboard sets
-``trainer.should_stop``. Works with ``lightning`` and the older ``pytorch_lightning`` package.
+``trainer.should_stop``. The run's expected length is the trainer's ``estimated_stepping_batches`` (unless you gave
+one). Works with ``lightning`` and the older ``pytorch_lightning`` package.
 """
 
 from __future__ import annotations
 
+import math
 import sys
 from typing import Any, Dict, Mapping, Optional
 
@@ -141,6 +143,23 @@ def classes(module: str = "lightning.pytorch") -> Dict[str, Any]:
             hparams = getattr(pl_module, "hparams", None)
             if hparams:
                 run.config.update(json_safe(dict(hparams)))
+
+        def on_train_start(self, trainer: Any, pl_module: Any) -> None:
+            if getattr(trainer, "global_rank", 0) != 0:
+                return
+            run = self._run if self._run is not None else self._target(trainer)
+            if run is None:
+                return
+            try:
+                # The run's length, as the trainer counts it now that its loaders are set up: the batches that step
+                # the optimizer (max_steps, or an epoch's batches over gradient accumulation, times max_epochs). The
+                # run's steps are the trainer's global_step, which counts the same with one optimizer it steps itself.
+                if getattr(pl_module, "automatic_optimization", True) and len(trainer.optimizers) <= 1:
+                    total = trainer.estimated_stepping_batches
+                    if math.isfinite(total) and total > 0:
+                        run._expect_steps(int(total))
+            except Exception:  # noqa: BLE001
+                pass
 
         def on_train_batch_end(self, trainer: Any, pl_module: Any, outputs: Any, batch: Any, batch_idx: int) -> None:
             run = self._run if self._run is not None else self._target(trainer)

@@ -16,6 +16,14 @@ Any object with three methods takes part (the protocol)::
 keeps the model's parameters as they were: :meth:`Model.keep` and :meth:`Model.restore` put them back bit for bit.
 
 PyTorch runs everything on the model's device (vectors are lists of tensors); the others work in NumPy float64.
+
+**Batch norm.** A layer that keeps running statistics was trained on each batch's own: its running statistics
+describe the activations of the weights it has now, not of the weights a landscape moves it to. So a PyTorch model
+is evaluated with those layers on the evaluation batch's statistics (``batchnorm="batch"``, the default) and
+everything else in evaluation mode; ``batchnorm="running"`` evaluates them on the running statistics, as every
+version up to 0.25.0 did. A layer you froze (in eval mode while the model trains) stays on its running statistics, as
+it trains. Keras models are evaluated on their moving statistics either way (Keras takes ``training=`` for the whole
+call, so batch statistics would turn dropout on with them).
 """
 
 from __future__ import annotations
@@ -24,9 +32,22 @@ import contextlib
 import math
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
+from .._modes import modes_of, own_pass, put_back
+from .._util import warn_once
 from ..capture.internals import select
+from .data import batch_size
 
 Vector = List[Any]
+#: How layers that keep running statistics are evaluated (``batchnorm=``).
+BATCHNORM = ("batch", "running")
+
+
+def _batchnorm(value: Any) -> str:
+    if value not in BATCHNORM:
+        raise ValueError(
+            'batchnorm is "batch" (layers with running statistics use the evaluation batch\'s own) or "running".'
+        )
+    return str(value)
 
 
 class Model:
@@ -73,13 +94,18 @@ class Model:
 
     @contextlib.contextmanager
     def evaluating(self) -> Iterator[None]:
-        """Evaluation mode for the block (dropout off, batch norm on running statistics), and the parameters put
-        back exactly afterwards."""
+        """Evaluation mode for the block (dropout off; batch norm as ``batchnorm=`` says, see the module), and the
+        parameters put back exactly afterwards."""
         kept = self.keep()
         try:
             yield
         finally:
             self.restore(kept)
+
+    def batchnorm_used(self) -> Optional[str]:
+        """How layers that keep running statistics were evaluated since this was last asked: ``"batch"`` (on each
+        evaluation batch's own), ``"running"``, or None for a model without such layers."""
+        return None
 
     # --- vectors (NumPy) ---------------------------------------------------------------------------------------------
 
@@ -416,20 +442,41 @@ class JaxModel(Model):
 class KerasModel(Model):
     """A Keras 3 model's trainable weights. The loss is ``loss(model, (x, y))`` when given, else the model's compiled
     loss. Gradients through the backend (PyTorch, TensorFlow or JAX); Hessian-vector products by central
-    differences of them."""
+    differences of them. Batch-norm layers are evaluated on their moving statistics (see the module)."""
 
     framework = "keras"
 
-    def __init__(self, model: Any, loss: Optional[Callable[..., Any]] = None, layers: Any = None) -> None:
+    def __init__(
+        self, model: Any, loss: Optional[Callable[..., Any]] = None, layers: Any = None, batchnorm: str = "batch"
+    ) -> None:
         self.model = model
         self.loss_fn = loss
         self.variables = list(model.trainable_weights)
         self.all_names = [str(getattr(v, "path", None) or getattr(v, "name", f"w{i}")).replace("/", ".") for i, v in enumerate(self.variables)]
         self.chosen = select(self.all_names, layers, 0)
         self.names = [self.all_names[i] for i in self.chosen]
+        self.batchnorm = _batchnorm(batchnorm)
+        if self.batchnorm == "batch" and self._has_batchnorm():
+            warn_once(
+                "landscape-keras-batchnorm",
+                "Kaimei: a landscape evaluates a Keras model's batch-norm layers on their moving statistics (each "
+                "batch's own only for PyTorch models), so points far from the final weights may read higher than the "
+                'run was there. Pass batchnorm="running" to say so yourself and not see this again.',
+            )
 
     def target(self) -> Any:
         return self.model
+
+    def _has_batchnorm(self) -> bool:
+        try:
+            flatten = getattr(self.model, "_flatten_layers", None)
+            layers = list(flatten()) if callable(flatten) else list(getattr(self.model, "layers", None) or [])
+        except Exception:  # noqa: BLE001 - a model whose layers can't be listed is taken to have none
+            return False
+        return any("BatchNorm" in type(layer).__name__ for layer in layers)
+
+    def batchnorm_used(self) -> Optional[str]:
+        return "running" if self._has_batchnorm() else None
 
     def get(self) -> Vector:
         import numpy as np
@@ -500,12 +547,23 @@ class TorchModel(Model):
     """A PyTorch module with ``loss(model, batch)`` (or a loss module, called as ``loss(model(x), y)``). Vectors are
     tensors on the model's device; gradients and Hessian-vector products (double backward) are exact. Evaluation
     runs in ``eval()`` mode under ``torch.no_grad`` where it can, with the random number generators forked, and the
-    parameters and buffers are restored bit for bit."""
+    parameters, the buffers and every module's mode are restored bit for bit.
+
+    ``batchnorm="batch"`` (the default) evaluates the layers that keep running statistics (batch norm, and instance
+    norm made to track them) on the evaluation batch's own, by putting those layers alone in training mode: what
+    they did while the weights were trained. ``"running"`` leaves them on the running statistics. A layer in eval
+    mode inside a training model is frozen and stays on its running statistics either way, and so does a batch of
+    one example, which has no statistics of its own. With the whole model in eval mode, the frozen layers are the
+    ones seen in eval mode at the optimizer's last step (a run's jobs note them, see ``remember``); with no step
+    seen, none is taken as frozen. A loss function that calls ``model.eval()`` itself decides for
+    itself: its landscape is on the running statistics, and says so once."""
 
     framework = "pytorch"
     exact_hvp = True
 
-    def __init__(self, module: Any, loss: Any = None, layers: Any = None, train_mode: bool = False) -> None:
+    def __init__(
+        self, module: Any, loss: Any = None, layers: Any = None, train_mode: bool = False, batchnorm: str = "batch"
+    ) -> None:
         import torch
 
         if loss is None:
@@ -518,6 +576,19 @@ class TorchModel(Model):
         self.names = [pairs[i][0] for i in chosen]
         self.params = [pairs[i][1] for i in chosen]
         self.train_mode = train_mode
+        self.batchnorm = _batchnorm(batchnorm)
+        #: The layers on their batch's statistics for the evaluation going on, and their buffers as it found them
+        #: (and whether a forward pass has moved those buffers since).
+        self._live: List[Any] = []
+        self._pristine: List[Tuple[Any, Any]] = []
+        self._stale = False
+        #: The layers seen frozen at the optimizer's last step (see remember), or None when no step was seen; and
+        #: the layers looked at there, found once for the steps between two evaluations.
+        self._frozen: Optional[set] = None
+        self._tracked: Optional[List[Any]] = None
+        self._on_batch = False
+        #: Whether the loss function was found to put the model in eval mode itself (None until its first evaluation).
+        self._loss_evals: Optional[bool] = None
         try:
             self.device = self.params[0].device
         except IndexError:
@@ -555,30 +626,118 @@ class TorchModel(Model):
         with torch.no_grad():
             params = [p.detach().clone() for p in self.module.parameters()]
             buffers = [b.detach().clone() for b in self.module.buffers()]
-        return params, buffers, self.module.training
+        # Each module's own mode: a model training with some layers frozen (in eval mode) gets exactly that back.
+        return params, buffers, modes_of(self.module)
 
     def restore(self, kept: Any) -> None:
         import torch
 
-        params, buffers, training = kept
-        with torch.no_grad():
-            for p, value in zip(self.module.parameters(), params):
-                p.copy_(value)
-            for b, value in zip(self.module.buffers(), buffers):
-                b.copy_(value)
-        self.module.train(training)
+        params, buffers, modes = kept
+        try:
+            # The modes first, each through its module's own train(): a module that moves its weights there (a LoRA
+            # layer taking apart the weights it merged for eval()) moves the ones about to be overwritten, and what
+            # is copied back below is then exactly what was kept, in the mode it was kept in.
+            put_back(modes)
+        finally:
+            with torch.no_grad():
+                for p, value in zip(self.module.parameters(), params):
+                    p.copy_(value)
+                for b, value in zip(self.module.buffers(), buffers):
+                    b.copy_(value)
+
+    # --- layers that keep running statistics ---------------------------------------------------------------------------
+
+    def _statistics(self) -> List[Any]:
+        """The layers whose answer depends on their mode: batch and instance norms that hold running statistics."""
+        from torch.nn.modules.batchnorm import _BatchNorm
+        from torch.nn.modules.instancenorm import _InstanceNorm
+
+        return [
+            m
+            for m in self.module.modules()
+            if isinstance(m, (_BatchNorm, _InstanceNorm))
+            and getattr(m, "running_mean", None) is not None
+            and getattr(m, "running_var", None) is not None
+        ]
+
+    def remember(self) -> None:
+        """Note which of those layers are frozen: in eval mode at an optimizer's step, so on their running
+        statistics while the weights are trained. Called at the optimizer's steps only (where the model is as it
+        trains), for an evaluation made in another mode: at the run's end or an epoch's, after a validation left
+        the whole model in eval mode. A model trained wholly in eval mode has every one of them frozen."""
+        if self.batchnorm != "batch":
+            return
+        layers = self._tracked
+        if layers is None:
+            layers = self._tracked = self._statistics()
+        self._frozen = {id(m) for m in layers if not m.training}
+
+    def learn(self, others: Any) -> None:
+        """Take what another job's model on the same module noted at the optimizer's steps: a landscape asked for
+        now, in the middle of a run, has seen no step of its own."""
+        for other in others:
+            if other is not self and getattr(other, "module", None) is self.module and getattr(other, "_frozen", None) is not None:
+                self._frozen = set(other._frozen)
+
+    def _modes(self, kept: Any) -> None:
+        """Evaluation mode for the module (dropout off), and with ``batchnorm="batch"`` its layers that keep running
+        statistics on the batch's own: training mode for those alone."""
+        module = self.module
+        found = self._statistics() if self.batchnorm == "batch" or self.train_mode else []
+        self._tracked = None  # looked for again at the next step: a model may gain and lose layers
+        # As the model trains now; in another mode, as it was at its optimizer's last step. Before any step was
+        # seen, no layer is known to be frozen.
+        frozen = {id(m) for m in found if not m.training} if module.training else (self._frozen or set())
+        module.train(self.train_mode)
+        if self.train_mode:
+            live = found
+        elif self._loss_evals:
+            live = []  # the loss function sets eval mode itself (see _evaluated): nothing to switch
+        else:
+            live = [m for m in found if id(m) not in frozen and not _reaches_other_ranks(m)]
+            for m in live:
+                m.training = True
+        saved = {id(b): value for b, value in zip(module.buffers(), kept[1])}
+        self._live = live
+        self._pristine = [(b, saved[id(b)]) for m in live for b in m.buffers(recurse=False) if id(b) in saved]
+        self._stale = False
+
+    def _counts(self) -> Optional[Callable[[], bool]]:
+        """A check to make after one evaluation: whether a batch norm on its batch's statistics counted the batch
+        (``num_batches_tracked``), which it does in training mode only. When none does, the loss function put the
+        model in eval mode before its forward pass. None when no layer here keeps such a count."""
+        from torch.nn.modules.batchnorm import _BatchNorm
+
+        counters = [
+            m.num_batches_tracked
+            for m in self._live
+            if isinstance(m, _BatchNorm) and m.track_running_stats and m.num_batches_tracked is not None
+        ]
+        if not counters:
+            return None
+        before = [int(c) for c in counters]
+        return lambda: any(int(c) != b for c, b in zip(counters, before))
+
+    def batchnorm_used(self) -> Optional[str]:
+        on_batch, self._on_batch = self._on_batch, False
+        if on_batch:
+            return "batch"
+        return "running" if self._statistics() else None
 
     @contextlib.contextmanager
     def evaluating(self) -> Iterator[None]:
         import torch
 
         kept = self.keep()
+        before = self._live, self._pristine, self._stale
         devices = [self.device.index or 0] if self.device.type == "cuda" else []
         try:
-            with torch.random.fork_rng(devices=devices):
-                self.module.train(self.train_mode)
+            # Kaimei's own passes: the hooks run.watch arms for a training step leave them alone.
+            with torch.random.fork_rng(devices=devices), own_pass():
+                self._modes(kept)
                 yield
         finally:
+            self._live, self._pristine, self._stale = before
             self.restore(kept)
 
     def _to_device(self, batch: Any) -> Any:
@@ -590,12 +749,74 @@ class TorchModel(Model):
             return {k: self._to_device(v) for k, v in batch.items()}
         return batch
 
-    def _loss_tensor(self, batch: Any) -> Any:
-        batch = self._to_device(batch)
+    def _clean(self) -> None:
+        """The running statistics as the evaluation found them, when a forward pass on batch statistics has moved
+        them since: for whatever reads them next (a batch of one example, a metric that sets eval mode itself)."""
+        if self._stale:
+            import torch
+
+            with torch.no_grad():
+                for buffer, value in self._pristine:
+                    buffer.copy_(value)
+            self._stale = False
+
+    def _evaluated(self, batch: Any, call: Callable[[Any], Any], loss: bool = False) -> Any:
+        """``call(batch on the device)``, with the layers that keep running statistics on this batch's own when it
+        has any: a batch of one example has none (PyTorch refuses it: "Expected more than 1 value per channel"),
+        so those layers answer for it from the running statistics, as they were when the evaluation began.
+
+        A loss function (``loss``) that calls ``model.eval()`` before its forward pass decides the statistics itself.
+        Its first evaluation shows it (no batch norm counts the batch); it is said once, and from then on nothing
+        is switched for it, so nothing moves the running statistics it reads either."""
+        moved = self._to_device(batch)
+        live = self._live
+        if not live:
+            return call(moved)
+        if batch_size(batch) > 1:
+            for m in live:
+                m.training = True  # again: a function may leave the model in another mode than it found
+            counted = self._counts() if loss and self._loss_evals is None else None
+            self._stale = True
+            try:
+                found = call(moved)
+            except ValueError as exc:
+                # A batch that reaches a layer as one value a channel all the same: as a batch of one example.
+                if "Expected more than 1" not in str(exc):
+                    raise
+            else:
+                if loss and self._loss_evals is None:
+                    self._loss_evals = counted is not None and not counted()
+                if loss and self._loss_evals:
+                    warn_once(
+                        "landscape-loss-eval",
+                        "Kaimei: the loss function given to a landscape puts the model in eval mode itself "
+                        "(model.eval()), so its batch-norm layers are evaluated on their running statistics, and "
+                        "points far from the final weights may read higher than the run was there. Leave the mode to "
+                        "Kaimei, which turns dropout off and puts every mode back, to have them on each batch's own.",
+                    )
+                    for m in live:
+                        m.training = False
+                    self._live, self._pristine = [], []
+                else:
+                    self._on_batch = True
+                return found
+        self._clean()
+        try:
+            for m in live:
+                m.training = False
+            return call(moved)
+        finally:
+            for m in live:
+                m.training = True
+
+    def _loss_of(self, batch: Any) -> Any:
         if self.criterion:
             x, y = batch[0], batch[1]
             return self.loss_fn(self.module(x), y)
         return self.loss_fn(self.module, batch)
+
+    def _loss_tensor(self, batch: Any) -> Any:
+        return self._evaluated(batch, self._loss_of, loss=True)
 
     def loss(self, batch: Any) -> float:
         import torch
@@ -607,8 +828,8 @@ class TorchModel(Model):
         import torch
 
         with torch.no_grad():
-            batch = self._to_device(batch)
-            return {name: float(fn(self.module, batch)) for name, fn in fns.items()}
+            self._clean()
+            return self._evaluated(batch, lambda moved: {name: float(fn(self.module, moved)) for name, fn in fns.items()})
 
     def grad(self, batch: Any) -> Tuple[float, Vector]:
         import torch
@@ -833,6 +1054,23 @@ def _is_float(value: Any) -> bool:
     return getattr(dtype, "kind", "") == "f"
 
 
+def _reaches_other_ranks(module: Any) -> bool:
+    """Whether ``module`` is a ``SyncBatchNorm`` of a distributed job: in training mode it gathers its statistics
+    from every rank, and the other ranks are not evaluating a landscape with this one. It stays on its running
+    statistics."""
+    import torch
+
+    if not isinstance(module, torch.nn.SyncBatchNorm):
+        return False
+    try:
+        distributed = torch.distributed
+        if not (distributed.is_available() and distributed.is_initialized()):
+            return False
+        return int(distributed.get_world_size(module.process_group or distributed.group.WORLD)) > 1
+    except Exception:  # noqa: BLE001 - a process group that can't be asked is taken to be there
+        return True
+
+
 def _dotted(path: str) -> str:
     """``['params']['Dense_0']['kernel']`` → ``params.Dense_0.kernel``."""
     out = path.replace("']['", ".").replace("'][", ".").replace("][", ".")
@@ -842,14 +1080,18 @@ def _dotted(path: str) -> str:
 
 
 def as_model(model: Any, loss: Any = None, layers: Any = None, **options: Any) -> Model:
-    """The landscape adapter for ``model`` (see the module docstring)."""
+    """The landscape adapter for ``model`` (see the module docstring). ``batchnorm="batch"`` (the default) or
+    ``"running"`` says how a PyTorch model's layers that keep running statistics are evaluated."""
+    batchnorm = _batchnorm(options.get("batchnorm", "batch"))
     if isinstance(model, Model):
         return model
     module = type(model).__module__.split(".", 1)[0]
     if module in ("keras", "tf_keras") or (hasattr(model, "trainable_weights") and hasattr(model, "compile")):
-        return KerasModel(model, loss=loss, layers=layers)
+        return KerasModel(model, loss=loss, layers=layers, batchnorm=batchnorm)
     if hasattr(model, "named_parameters") and hasattr(model, "register_forward_hook"):
-        return TorchModel(model, loss=loss, layers=layers, train_mode=bool(options.get("train_mode", False)))
+        return TorchModel(
+            model, loss=loss, layers=layers, train_mode=bool(options.get("train_mode", False)), batchnorm=batchnorm
+        )
     if all(hasattr(model, name) for name in ("params", "set_params", "loss")) and callable(getattr(model, "params")):
         return ProtocolModel(model)
     if module == "sklearn" or hasattr(model, "coef_") or hasattr(model, "coefs_"):
@@ -879,6 +1121,7 @@ def _is_pytree(value: Any) -> bool:
 
 
 __all__ = [
+    "BATCHNORM",
     "FunctionalModel",
     "JaxModel",
     "KerasModel",

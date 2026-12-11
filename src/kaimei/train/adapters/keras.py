@@ -9,7 +9,8 @@
 ``kaimei.autolog()`` adds it to every ``fit``. Batch logs become ``train/<metric>`` at each step; epoch-end
 validation becomes ``val/<metric>`` (Keras's ``val_`` prefix), the epoch's training averages
 ``train/epoch_<metric>``, the epoch ``axis/epoch``, and the optimizer's learning rate ``opt/lr``. The model's layers
-become its module tree. A stop asked for in the dashboard sets ``model.stop_training``.
+become its module tree, and a fit's batches times its epochs the run's expected length (unless you gave one, or
+Keras can't count the batches). A stop asked for in the dashboard sets ``model.stop_training``.
 """
 
 from __future__ import annotations
@@ -48,6 +49,17 @@ def _learning_rate(model: Any) -> Optional[float]:
             return None
 
 
+def _steps_per_execution(model: Any) -> int:
+    """Batches in one call of the model's train function (0 when it can't be told, or changes as it goes)."""
+    value = getattr(model, "steps_per_execution", None)
+    try:
+        if value is None:
+            return 1
+        return int(value.numpy() if hasattr(value, "numpy") else value)
+    except Exception:  # noqa: BLE001 - "auto", or a variable that can't be read here
+        return 0
+
+
 def callback_class(module: str = "keras") -> Any:
     if module in _built:
         return _built[module]
@@ -62,6 +74,7 @@ def callback_class(module: str = "keras") -> Any:
             self._owned = False
             self._options = run_options
             self._step = 0
+            self._planned = False
 
         def on_train_begin(self, logs: Any = None) -> None:
             if self._run is None or self._run.finished:
@@ -69,6 +82,7 @@ def callback_class(module: str = "keras") -> Any:
             run = self._run
             if run is None:
                 return
+            self._planned = False
             self._step = run.step
             run._advance_step(self._step, driver=DRIVER)
             run._patch({"environment": {"framework": "keras"}})
@@ -80,6 +94,21 @@ def callback_class(module: str = "keras") -> Any:
                 if lr is not None:
                     config["learning_rate"] = lr
                 run.config.update(config)
+
+        def on_epoch_begin(self, epoch: int, logs: Any = None) -> None:
+            run = self._run
+            if run is None or self._planned:
+                return
+            self._planned = True
+            try:
+                # Once a fit, at its first epoch (which says where it starts: initial_epoch): the steps it has to
+                # come, when Keras knows an epoch's batches and each batch is one step here (one batch an execution).
+                params = self.params or {}
+                steps, epochs = params.get("steps"), params.get("epochs")
+                if steps and epochs and int(epochs) > int(epoch) and _steps_per_execution(self.model) == 1:
+                    run._expect_steps(self._step + int(steps) * (int(epochs) - int(epoch)))
+            except Exception:  # noqa: BLE001
+                pass
 
         def on_train_batch_end(self, batch: int, logs: Any = None) -> None:
             run = self._run

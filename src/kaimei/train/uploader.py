@@ -64,16 +64,16 @@ HEARTBEAT_SECONDS = 30.0
 MAX_ITEMS = 2000
 GZIP_ABOVE = 16 * 1024
 #: The routes Kaimei reads a gzip body on (any other answers 415 unsupported_encoding): a batch's records, a
-#: landscape, a checkpoint, probe results, a probe set and an artifact's manifest. Bodies over GZIP_ABOVE go there
-#: compressed.
+#: landscape, a checkpoint, probe results and embeddings, a probe set and an artifact's manifest. Bodies over
+#: GZIP_ABOVE go there compressed.
 _GZIP_ROUTES = re.compile(
-    r"^/v1/(?:runs/[^/]+/(records|landscapes|checkpoints|probe-results)|(probe-sets)|(artifacts))$"
+    r"^/v1/(?:runs/[^/]+/(records|landscapes|checkpoints|probe-results|probe-embeddings)|(probe-sets)|(artifacts))$"
 )
 
 
 def gzip_route(method: str, path: str) -> Optional[str]:
     """The name of the route when Kaimei reads a gzip body there (``records``, ``landscapes``, ``checkpoints``,
-    ``probe-results``, ``probe-sets``, ``artifacts``), else None."""
+    ``probe-results``, ``probe-embeddings``, ``probe-sets``, ``artifacts``), else None."""
     match = _GZIP_ROUTES.match(path) if method == "POST" else None
     return (match.group(1) or match.group(2) or match.group(3)) if match else None
 REQUEST_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
@@ -374,6 +374,11 @@ class Uploader:
         self._no_object_store = False
         #: The API has no artifact routes (an older one): artifacts stay in the journal.
         self._no_artifacts = False
+        #: The API has no route for probe embeddings (an older one): none are sent after its first answer, and the
+        #: run's probe sets stop reading them. And the probe sets Kaimei takes no more embeddings of in this run (the
+        #: 200 evaluations it keeps are in).
+        self.no_embeddings = False
+        self._embeddings_refused: set = set()
         self._unreachable = False
         self._quota_wait = QUOTA_WAIT
         self._owner_checked = time.monotonic()

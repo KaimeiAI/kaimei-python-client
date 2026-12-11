@@ -11,7 +11,7 @@
 iteration logs every evaluation set's metrics (``train/binary_logloss``, ``valid/binary_logloss``) and the new
 trees' ``tree/gain``, ``tree/depth``, ``tree/leaves`` and ``tree/round_time``, and at ``detail="standard"`` and up the
 gain by feature (``layers/tree_gain``, see ``capture.trees``). A stop asked for in the dashboard ends training the way
-early stopping does.
+early stopping does. The iteration training is to end at is the run's expected length, unless you gave one.
 """
 
 from __future__ import annotations
@@ -86,6 +86,8 @@ class KaimeiCallback:
                     run.config.update({"lightgbm": json_safe(params)})
             except Exception:  # noqa: BLE001
                 pass
+            # Where its iterations end is the run's expected length (an iteration is a step), unless it was given one.
+            run._expect_steps(getattr(env, "end_iteration", None) or 0)
         try:
             values: Dict[str, Any] = {}
             results = list(env.evaluation_result_list or [])

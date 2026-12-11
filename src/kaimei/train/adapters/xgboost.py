@@ -11,7 +11,8 @@
 logs every evaluation set's metrics (``train/logloss``, ``valid/logloss``; with several other sets their own names)
 and the new round's trees: ``tree/gain`` (total split gain), ``tree/depth``, ``tree/leaves`` and ``tree/round_time``,
 and at ``detail="standard"`` and up the gain by feature (``layers/tree_gain``, see ``capture.trees``). A stop asked
-for in the dashboard ends training after the round.
+for in the dashboard ends training after the round. Under ``autolog`` the rounds asked for (``num_boost_round``) are
+the run's expected length, unless you gave one.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import time
 from typing import Any, Dict, Optional
 
 from .._util import json_safe
-from . import Patches, as_list, end_run, ensure_run, eval_prefixes, with_argument
+from . import Patches, argument, as_list, end_run, ensure_run, eval_prefixes, with_argument
 
 _patches = Patches()
 _built: Dict[str, Any] = {}
@@ -157,6 +158,9 @@ def enable(module: str) -> None:
         def train(*args: Any, **kwargs: Any) -> Any:
             run, owned = ensure_run("xgboost")
             ours = callback(run=run)
+            if run is not None:
+                # The rounds asked for are the run's expected length (a round is a step), unless it was given one.
+                run._expect_steps(argument(original, args, kwargs, "num_boost_round") or 0)
 
             def add(given: Any) -> Any:
                 callbacks = as_list(given)

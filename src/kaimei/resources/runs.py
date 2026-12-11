@@ -152,6 +152,12 @@ class Runs(Resource):
         """Attach a landscape computed elsewhere (``kaimei.train.landscape.calculate`` makes the body)."""
         return self._post(f"/v1/runs/{run_id}/landscapes", dict(body))
 
+    def delete_landscape(self, run_id: str, landscape_id: str) -> APIObject:
+        """Remove a landscape from a run; what it took is given back. A run of a plan that keeps
+        one landscape can then record another in its place (one computed again by this release,
+        whose landscapes of models with batch norm are right: ``kaimei landscape``)."""
+        return self._delete(f"/v1/runs/{run_id}/landscapes/{landscape_id}")
+
     def checkpoints(self, run_id: str) -> Any:
         """The run's checkpoints, oldest step first; each one's ``model`` is ``{id, slug, name, registered}`` or None."""
         return self._get(f"/v1/runs/{run_id}/checkpoints")
@@ -177,3 +183,35 @@ class Runs(Resource):
         body = compact({"name": name, "slug": slug, "project": project, "description": description}) or {}
         body["link"] = bool(link)
         return self._post(f"/v1/runs/{run_id}/checkpoints/{checkpoint_id}/register", body)
+
+    def story(self, run_id: str) -> APIObject:
+        """The story of a run, worked out by Kaimei from the run's own series, events, checkpoints
+        and findings (no model writes it): ``headline``, ``verdict`` (``healthy``, ``watch``,
+        ``trouble`` or ``unknown``), up to 8 ``phases`` that tile its steps (warm-up, fast, steady,
+        plateau, rising, unstable, diverged), each with a sentence and its numbers, and the
+        ``moments`` worth a look."""
+        return self._get(f"/v1/runs/{run_id}/story")
+
+    def probe_dynamics(
+        self, run_id: str, *, probe_set: Optional[str] = None, examples: Optional[int] = None
+    ) -> APIObject:
+        """A probe set's predictions over the run's evaluations: accuracy, confidence, loss, how
+        many answers changed (``flips``), accuracy per class, the confusion matrix and calibration
+        at each evaluation, and every shown example's prediction at every evaluation, packed
+        (``predictions``: base64 bytes of ``round(p * 255)`` as ``[evaluation][example][class]``;
+        32-bit floats and ``targets`` for a regression set). ``probe_set`` left out is the run's
+        latest evaluated set; a set larger than ``examples`` (2,000 unless given) shows a sample
+        that keeps its mislabeled, forgotten and hard examples."""
+        params = {"probe_set": probe_set, "examples": examples}
+        return self._get(f"/v1/runs/{run_id}/probe-dynamics", compact(params))
+
+    def probe_embeddings(
+        self, run_id: str, *, probe_set: Optional[str] = None, examples: Optional[int] = None
+    ) -> APIObject:
+        """A layer's representation of the probe examples at each evaluation (recorded with
+        ``run.probe(..., embed=True)``), projected on the three leading principal directions of
+        the last one: ``points`` (base64 16-bit integers times ``scale``, as
+        ``[evaluation][example][axis]``), the share of variance the axes hold, and for a
+        classification set how far apart the classes are at each evaluation (``separation``)."""
+        params = {"probe_set": probe_set, "examples": examples}
+        return self._get(f"/v1/runs/{run_id}/probe-embeddings", compact(params))

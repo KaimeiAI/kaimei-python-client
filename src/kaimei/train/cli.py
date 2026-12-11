@@ -433,6 +433,15 @@ def parser() -> argparse.ArgumentParser:
     land.add_argument("--batch-size", type=int, default=None)
     land.add_argument("--seed", type=int, default=0)
     land.add_argument("--layers", action="append", default=None, help="glob of tensors to move (repeatable)")
+    land.add_argument(
+        "--batchnorm",
+        choices=("batch", "running"),
+        default="batch",
+        help="with --model: batch-norm layers on each evaluation batch's own statistics (default), or their running ones",
+    )
+    land.add_argument(
+        "--levels", type=int, default=None, help="zoom levels of a plane (default: 2 for pca-plane, 1 for random-plane)"
+    )
     land.add_argument("--out", default=None, help="also write the landscape as JSON to this file")
     land.add_argument("--no-upload", action="store_true", help="compute (and --out) without sending")
     land.add_argument("--unsafe-load", action="store_true", help="read checkpoints with torch.load(weights_only=False)")

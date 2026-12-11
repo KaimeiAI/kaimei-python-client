@@ -10,6 +10,10 @@ checkpoints load into) ``fn(model, batch)``. ``--data pkg.mod:name`` is evaluati
 Checkpoints are ``torch.save``d state dicts (or dicts holding one under ``state_dict``/``model``, as Lightning
 writes), ``.npz`` or ``.safetensors`` files, or Hugging Face ``checkpoint-<step>`` folders; their step is the last
 number in the name. The last checkpoint is the centre; the others make the trajectory (at most 40, evenly spread).
+
+With ``--model`` the module's batch-norm layers are evaluated on each evaluation batch's own statistics
+(``--batchnorm running``: on the last checkpoint's running statistics, as before). ``--levels N`` asks for a plane at
+``N`` zoom levels (by default 2 for a trajectory plane, 1 for a random one).
 """
 
 from __future__ import annotations
@@ -123,8 +127,11 @@ def run_cli(args: Any) -> int:
     if args.model:
         module = import_object(args.model)()
         module.load_state_dict(final_state)
-        model: Any = TorchModel(module, loss=loss, layers=layers)
+        # The checkpoints set the module's parameters; its batch-norm layers keep the last checkpoint's running
+        # statistics, so they are evaluated on each batch's own (--batchnorm running for the old way).
+        model: Any = TorchModel(module, loss=loss, layers=layers, batchnorm=getattr(args, "batchnorm", None) or "batch")
     else:
+        # A loss over the parameter dict does its own forward pass: how it normalises is its to say.
         model = FunctionalModel(final_state, loss, layers=layers)
 
     def vector_of(path: Path) -> Any:
@@ -135,6 +142,8 @@ def run_cli(args: Any) -> int:
         return model.from_numpy([_numpy(state[n]) for n in model.names])
 
     options: Dict[str, Any] = {"resolution": args.resolution, "seed": args.seed, "center_step": final_step}
+    if getattr(args, "levels", None) is not None:
+        options["levels"] = args.levels
     temp: Optional[tempfile.TemporaryDirectory] = None
     try:
         if args.kind == "pca-plane":

@@ -27,7 +27,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
 
 from ._util import atomic_write_json, inside, json_safe, log, now_ms, read_json, warn_once
-from .journal import FILES_DIR, T_CHECKPOINT, T_PROBE_RESULTS, T_PROBE_SET, Record
+from .journal import (
+    FILES_DIR,
+    T_CHECKPOINT,
+    T_PROBE_EMBEDDINGS,
+    T_PROBE_RESULTS,
+    T_PROBE_SET,
+    Record,
+)
 
 if TYPE_CHECKING:
     from .run import Run
@@ -221,6 +228,8 @@ def send(uploader: "Uploader", record: Record, pending: Dict[str, Any]) -> Tuple
         return _send_checkpoint(uploader, record, pending)
     if record.type == T_PROBE_RESULTS:
         return _send_probe_results(uploader, record)
+    if record.type == T_PROBE_EMBEDDINGS:
+        return _send_probe_embeddings(uploader, record)
     return 200, None, {}
 
 
@@ -474,7 +483,69 @@ def _send_probe_results(uploader: "Uploader", record: Record) -> Tuple[int, Any,
     return status, data, headers
 
 
+def _send_probe_embeddings(uploader: "Uploader", record: Record) -> Tuple[int, Any, Mapping[str, str]]:
+    """``POST /v1/runs/{id}/probe-embeddings`` (contract §20): a probe set's embeddings at one evaluation, the
+    record's 16-bit floats as base64. Sent like probe results: under a key naming its place in the journal, so a
+    resend is stored once, and compressed when the API reads that. An API without the route is said once and sent no
+    more of them (the run's probe sets stop reading them too); ones Kaimei won't take (the 200 evaluations a run keeps
+    are in, the plan's storage is full) are said once and never hold up the rest."""
+    import base64
+
+    from .uploader import _error
+
+    refs = _state(uploader)
+    header = dict(record.header) if isinstance(record.header, dict) else {}
+    ref = str(header.get("probe"))
+    probe_set = refs["probe_sets"].get(ref)
+    if not probe_set or uploader.no_embeddings or ref in uploader._embeddings_refused:
+        return 200, None, {}  # its probe set was refused or never registered, or Kaimei takes no (more) embeddings
+    body = {
+        "probe_set": probe_set,
+        "step": header.get("step"),
+        "layer": header.get("layer"),
+        "source_dim": header.get("source_dim"),
+        "dim": header.get("dim"),
+        "rows": header.get("rows"),
+        "projection": header.get("projection"),
+        "encoding": header.get("encoding") or "f16",
+        "data": base64.b64encode(record.blob).decode("ascii"),
+    }
+    path = f"/v1/runs/{uploader.run_id}/probe-embeddings"
+    status, data, headers = uploader._send_json("POST", path, body, _key(uploader, record, "probe-embeddings"))
+    if status in (200, 201):
+        return 200, data, headers
+    err = _error(data)
+    code = err.get("code")
+    if status == 404 and code == "run_not_found":
+        uploader._missing_run(data)
+    if status in (404, 405) and code != "probe_set_not_found":
+        uploader.no_embeddings = True
+        if uploader._said("probe-embeddings-route"):
+            log.warning(
+                "Kaimei: this Kaimei API (%s) has no probe-embedding route yet (HTTP %s); run %s sends its probe "
+                "sets' predictions as before, and no embeddings.",
+                uploader.client.base_url,
+                status,
+                uploader.run_id,
+            )
+        return 200, None, {}
+    if status == 403 and code == "quota_exceeded":
+        _quota(uploader, data, "probe embeddings in its journal only")
+        return 200, None, {}
+    if status in (400, 404, 409, 413, 422):
+        if status == 400 and err.get("param") in ("step", "layer", "dim"):
+            # The evaluations a run keeps of this set are in, or it holds another layer's (a run resumed with
+            # another embed=): the set's later ones would be refused alike, so they are not sent, and the set
+            # (which looks here by its reference) stops reading the layer for them.
+            uploader._embeddings_refused.add(ref)
+        if uploader._said(f"probe-embeddings-refused:{err.get('param')}"):
+            log.warning("Kaimei: refused probe embeddings of run %s: %s", uploader.run_id, err.get("message") or status)
+        return 200, None, {}
+    uploader._refused(status, data, headers)
+    return status, data, headers
+
+
 __all__ = ["Checkpoint", "UPLOADS", "load_extraction", "metrics_at", "send", "take"]
 
 # Records this module writes (the run packs them; see Run._pack).
-RECORD_TYPES: List[int] = [T_CHECKPOINT, T_PROBE_SET, T_PROBE_RESULTS]
+RECORD_TYPES: List[int] = [T_CHECKPOINT, T_PROBE_SET, T_PROBE_RESULTS, T_PROBE_EMBEDDINGS]

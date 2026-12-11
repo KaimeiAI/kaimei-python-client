@@ -19,6 +19,10 @@ and afterwards from saved checkpoints: ``kaimei landscape --run <id> --checkpoin
 data the fixed batches are chosen from by ``seed`` (``batches=4``), and their fingerprint is stored with every
 result. Every landscape is a slice through two of millions of directions: an illustration, not a proof. NumPy is
 needed (``pip install "kaimei[train]"``).
+
+A PyTorch model's batch-norm layers are evaluated on each evaluation batch's own statistics, as they were trained
+(``batchnorm="batch"``; ``"running"`` for their running statistics: see :mod:`kaimei.train.landscape.models`). A
+trajectory plane comes at two zoom levels, the whole path and a finer grid around its end (``levels=``).
 """
 
 from __future__ import annotations
@@ -35,10 +39,13 @@ from .methods import (
     lanczos,
     line,
     noise_scale,
+    path_zooms,
     pca_plane,
     random_directions,
+    range_zooms,
     step_probe,
     top_eigenvalues,
+    zoom_levels,
 )
 from .models import (
     FunctionalModel,
@@ -64,12 +71,16 @@ def calculate(
     batches: int = 4,
     batch_size: Any = None,
     seed: int = 0,
+    batchnorm: str = "batch",
     **options: Any,
 ) -> Any:
     """One landscape of ``model`` without a run: the body ``POST /v1/runs/{id}/landscapes`` takes for
     ``random-plane``, ``line`` (``start=``, ``end=`` as lists of arrays) and ``hessian``, or ``pca-plane`` with
-    ``snapshots=`` (a :class:`Snapshots`); ``noise-scale`` returns its numbers. The model is left exactly as it was."""
-    adapter = as_model(model, loss=loss, layers=layers)
+    ``snapshots=`` (a :class:`Snapshots`); ``noise-scale`` returns its numbers. The model is left exactly as it was.
+    ``batchnorm`` says how a PyTorch model's batch-norm layers are evaluated: on each evaluation batch's own
+    statistics (``"batch"``) or on their running statistics (``"running"``); ``levels=`` how many zoom levels a plane
+    gets."""
+    adapter = as_model(model, loss=loss, layers=layers, batchnorm=batchnorm)
     evalset = EvalSet([None], seed, "none") if data is None else fixed_batches(data, batches=batches, batch_size=batch_size, seed=seed)
     if kind == "noise-scale":
         return noise_scale(adapter, evalset)
@@ -103,8 +114,11 @@ __all__ = [
     "lanczos",
     "line",
     "noise_scale",
+    "path_zooms",
     "pca_plane",
     "random_directions",
+    "range_zooms",
     "step_probe",
     "top_eigenvalues",
+    "zoom_levels",
 ]

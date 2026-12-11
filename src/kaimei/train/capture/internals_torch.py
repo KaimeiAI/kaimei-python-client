@@ -46,6 +46,7 @@ import time
 import weakref
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .._modes import in_own_pass
 from .._util import log, warn_once
 from . import torch_stats as S
 from .internals import (
@@ -1128,7 +1129,7 @@ class TorchEngine:
         saturating = "tanh" if kind in _TANH else "sigmoid" if kind in _SIGMOID else None
 
         def hook(mod: Any, inputs: Any, output: Any) -> None:
-            if name in self._acts or not mod.training:
+            if name in self._acts or not mod.training or in_own_pass():
                 return
             began = time.perf_counter()
             try:
@@ -1164,7 +1165,7 @@ class TorchEngine:
 
     def _attention_output_hook(self, name: str) -> Callable[..., None]:
         def hook(mod: Any, inputs: Any, output: Any) -> None:
-            if name in self._attn or not mod.training:
+            if name in self._attn or not mod.training or in_own_pass():
                 return
             began = time.perf_counter()
             try:
@@ -1190,7 +1191,7 @@ class TorchEngine:
 
     def _mha_hook(self, name: str) -> Callable[..., None]:
         def hook(mod: Any, args: Any, kwargs: Any) -> None:
-            if name in self._attn or not mod.training:
+            if name in self._attn or not mod.training or in_own_pass():
                 return
             began = time.perf_counter()
             try:
@@ -1206,7 +1207,7 @@ class TorchEngine:
 
     def _bn_hook(self, name: str) -> Callable[..., None]:
         def hook(mod: Any, inputs: Any) -> None:
-            if name in self._bn or not mod.training or getattr(mod, "running_mean", None) is None:
+            if name in self._bn or not mod.training or in_own_pass() or getattr(mod, "running_mean", None) is None:
                 return
             began = time.perf_counter()
             try:
@@ -1275,7 +1276,7 @@ class TorchEngine:
 
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             result = original(*args, **kwargs)
-            if self._example is None:
+            if self._example is None and not in_own_pass():
                 torch = _torch()
                 if torch.is_grad_enabled():
                     began = time.perf_counter()
@@ -1326,6 +1327,8 @@ class TorchEngine:
 
     def _grad_hook(self, index: int) -> Callable[[Any], None]:
         def hook(grad: Any) -> None:
+            if in_own_pass():
+                return  # a landscape's gradient, not a micro-batch of the training's
             began = time.perf_counter()
             try:
                 torch = _torch()

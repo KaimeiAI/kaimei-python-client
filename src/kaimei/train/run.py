@@ -249,6 +249,7 @@ class Run(Listener):
         job_type: Optional[str] = None,
         tags: Optional[Sequence[str]] = None,
         notes: Optional[str] = None,
+        total_steps: Optional[int] = None,
         id: Optional[str] = None,
         resume: bool = False,
         dir: Optional[Union[str, os.PathLike]] = None,
@@ -278,6 +279,8 @@ class Run(Listener):
             raise ValueError(f"detail is one of {', '.join(DETAIL_LEVELS)}, not {detail!r}.")
         if code not in (True, False, "diff"):
             raise ValueError('code is True, False or "diff".')
+        if total_steps is not None:
+            total_steps = _whole_steps(total_steps)  # a wrong one is heard of before anything is made
         self._pid = os.getpid()
         self._lock = threading.RLock()
         self._flush_lock = threading.Lock()
@@ -419,8 +422,12 @@ class Run(Listener):
         self._stop_checkpoint: Optional[str] = None
         self._batch_ids: Any = None
         self._landscapes: Any = None
+        #: The run's length as an adapter read it from its framework (see _expect_steps), until expect() says one.
+        self._adapter_steps: Optional[int] = None
         self.config = Config(self, cfg if not self._resumed else manifest["create"].get("config") or {})
         self.summary = Summary(self)
+        if total_steps is not None:
+            self.expect(total_steps)
         if self._resumed:
             if cfg:
                 self.config.update(cfg)
@@ -769,6 +776,29 @@ class Run(Listener):
             if self._driver == driver:
                 self._driver = None
 
+    def expect(self, steps: int) -> None:
+        """How many steps the run is expected to take (``kaimei.init(total_steps=)`` says the same): Kaimei shows
+        its progress and the time left from it. It is the summary value ``total_steps``, so it can be set again when
+        the plan changes. The framework adapters say it themselves where their framework knows (a Lightning or
+        Hugging Face trainer, a Keras ``fit``, boosting rounds, Stable-Baselines3's ``learn``), unless you have."""
+        count = _whole_steps(steps)
+        self._adapter_steps = None
+        self.summary.update({"total_steps": count})
+
+    def _expect_steps(self, steps: Any) -> None:
+        """For adapters: the framework's own count of the run's steps, kept unless ``expect`` (or ``init``, or the
+        summary itself) holds another, or the run is past it already (a short fit inside a longer run). Never
+        raises."""
+        try:
+            count = int(steps)
+            held = self.summary.get("total_steps")
+            if count <= self._step or count == held or (held is not None and held != self._adapter_steps):
+                return
+            self._adapter_steps = count
+            self.summary.update({"total_steps": count})
+        except Exception:  # noqa: BLE001
+            logger.debug("Kaimei: an adapter's expected steps failed.", exc_info=True)
+
     def define(self, key: str, goal: Optional[str] = None, unit: Optional[str] = None, axis: str = "step") -> None:
         """How a series is summed up: ``goal`` is ``min``, ``max`` or ``none`` (by default from its name: losses
         and errors ``min``, scores ``max``); ``unit`` is shown beside it. ``axis`` stays in this process."""
@@ -901,8 +931,11 @@ class Run(Listener):
         ``every="epoch"`` computes it on schedule; ``at="end"`` when the run finishes (a trajectory collects its
         snapshots meanwhile). Options: ``model``, ``loss`` (``loss(model, batch)``), ``data`` (evaluation data, from
         which ``batches`` fixed batches are chosen by ``seed``), ``optimizer``, ``resolution=31``, ``ranges``,
-        ``layers``, ``metrics``. Grids and lines go to Kaimei as landscapes; sharpness, noise scale and step probes as
-        ``landscape/*`` series."""
+        ``layers``, ``metrics``; ``levels`` (a plane's zoom levels: its grid and finer grids around the final point,
+        2 for a trajectory and 1 for a random plane); ``batchnorm`` (``"batch"``, the default: a PyTorch model's
+        batch-norm layers are evaluated on each evaluation batch's own statistics, as they were trained;
+        ``"running"``: on their running statistics). Grids and lines go to Kaimei as landscapes; sharpness, noise
+        scale and step probes as ``landscape/*`` series."""
         from .landscape.schedule import landscape as _landscape
 
         return _landscape(self, kind, every=every, at=at, **options)
@@ -1160,6 +1193,7 @@ class Run(Listener):
         classes: Optional[Sequence[Any]] = None,
         model: Any = None,
         batch_size: int = 256,
+        embed: Union[bool, str, None] = False,
     ) -> Probe:
         """Track these examples across training: their predictions are computed here at every evaluation
         (``every``: ``"epoch"``, ``"eval"``, ``"checkpoint"``, or a number of steps) and sent to Kaimei, for data
@@ -1169,6 +1203,12 @@ class Run(Listener):
         links them to the set, so Kaimei can explain the examples with each checkpoint recorded with
         ``upload="structure"``: the Checkpoints tab's filmstrip and reliance. Name a dict's keys after the model's
         inputs.
+
+        ``embed=True`` also records, in the same forward pass, what the model's last ``Linear`` layer reads for
+        each example (``embed="<module name>"``: that module's output): averaged to one row of features for each
+        example, projected to 64 numbers when wider, for the set's first 5,000 examples, so Kaimei can show how the
+        model's picture of the examples moves over training. PyTorch modules, and Keras models built from layers;
+        see :mod:`kaimei.train.probes`.
 
         ``examples`` is what the model takes (an array, tensor, DataFrame, or a dict of tensors for a model called
         with keywords). Framework adapters evaluate at their epochs and evaluations; a plain loop evaluates when
@@ -1188,6 +1228,7 @@ class Run(Listener):
             classes=classes,
             model=model,
             batch_size=batch_size,
+            embed=embed,
         )
         if upload_inputs:
             self._probe_inputs(probe, examples)
@@ -1239,7 +1280,10 @@ class Run(Listener):
         done = 0
         for probe in list(self._probes):
             try:
-                if probe.evaluate(model if model is not None else probe.model or self._last_model, step=step):
+                # (`probe.model or ...` would ask a model for its truth: a compiled module answers with its length, and
+                # most modules have none.)
+                own = probe.model if probe.model is not None else self._last_model
+                if probe.evaluate(model if model is not None else own, step=step):
                     done += 1
             except Exception:  # noqa: BLE001
                 logger.debug("Kaimei: evaluating a probe set failed.", exc_info=True)
@@ -1254,7 +1298,8 @@ class Run(Listener):
         for probe in list(self._probes):
             try:
                 if probe.due(when, at):
-                    chosen = model if model is not None else probe.model or self._last_model
+                    own = probe.model if probe.model is not None else self._last_model
+                    chosen = model if model is not None else own
                     if chosen is not None:
                         probe.evaluate(chosen, step=at)
             except Exception:  # noqa: BLE001
@@ -1529,6 +1574,10 @@ class Run(Listener):
                     actions.append(json_record(T_PROBE_SET, json_safe(probe.record())))
                 body = {"probe": probe.ref, **info, "predictions": predictions, "losses": losses}
                 actions.append(json_record(T_PROBE_RESULTS, json_safe(body)))
+                # What the same forward pass read of a layer (run.probe(embed=)), as a record of its own after them.
+                embeddings = probe.embedding_record(item[4], info) if len(item) > 4 else None
+                if embeddings is not None:
+                    actions.append(embeddings)
         except Exception as exc:  # noqa: BLE001 - one bad evaluation never costs the rest of the flush
             warn_once(f"understanding:{tag}:{type(exc).__name__}", "Kaimei: couldn't record a %s: %s", {"k": "checkpoint", "P": "probe set", "R": "probe evaluation"}[tag], exc)
 
@@ -1757,6 +1806,17 @@ def exit_info(exc_type: Any, exc: Any, tb: Any) -> Dict[str, Any]:
         "message": scrub_text(str(exc))[:4000],
         "traceback": scrub_text("\n".join(lines))[-16000:],
     }
+
+
+def _whole_steps(value: Any) -> int:
+    """A run's expected length: a whole number of steps, 1 or more."""
+    try:
+        count = int(value)
+        if isinstance(value, bool) or count != value or count < 1:
+            raise ValueError(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"A run's expected steps (total_steps) are a whole number, 1 or more, not {value!r}.") from None
+    return count
 
 
 def _plain(value: Any) -> Dict[str, Any]:

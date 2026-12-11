@@ -118,6 +118,10 @@ class FakeKaimei:
         self.no_sweep_routes = False
         #: Probe sets answer ``inputs`` and take ``PUT /v1/probe-sets/{id}/inputs`` (False: an older API).
         self.probe_inputs_route = True
+        #: ``POST /v1/runs/{id}/probe-embeddings`` (contract §20) answers 404 (an API from before it), and the
+        #: evaluations of one probe set a run keeps.
+        self.no_embedding_route = False
+        self.embedding_evaluations = 200
         # Versioned artifacts (contract §14): artifacts by (project, name), versions by id, blobs by SHA-256.
         self.no_artifact_routes = False
         self.artifacts: Dict[Tuple[Optional[str], str], Dict[str, Any]] = {}
@@ -204,7 +208,7 @@ class FakeKaimei:
         return result
 
     def _route_once(self, method: str, parts: List[str], query: Dict[str, List[str]], headers: Dict[str, str], content: bytes) -> Tuple[int, Dict[str, str], Any]:
-        if self.no_understanding_routes and (parts[:2] in (["v1", "probe-sets"], ["v1", "models"]) or parts[3:4] in (["checkpoints"], ["probe-results"])):
+        if self.no_understanding_routes and (parts[:2] in (["v1", "probe-sets"], ["v1", "models"]) or parts[3:4] in (["checkpoints"], ["probe-results"], ["probe-embeddings"])):
             return _error(404, "not_found", "Not found")
         if parts[:2] == ["v1", "probe-sets"] and parts[3:4] == ["inputs"]:
             return self._probe_inputs(method, parts[2], json.loads(content) if content else {})
@@ -288,6 +292,10 @@ class FakeKaimei:
             return 200, {}, {"object": "list", "data": rows, "total": len(rows), "limit": 50, "offset": 0, "has_more": False, "next_cursor": None}
         if tail == "probe-results" and method == "POST":
             return self._probe_results(run, json.loads(content))
+        if tail == "probe-embeddings" and method == "POST":
+            if self.no_embedding_route:
+                return 404, {}, {"detail": "Not Found"}
+            return self._probe_embeddings(run, json.loads(content))
         if tail == "artifact-uses" and method == "POST" and not self.no_artifact_routes:
             body = json.loads(content)
             found = self._resolve(body.get("version") or body.get("artifact") or "", body.get("project"))
@@ -402,6 +410,45 @@ class FakeKaimei:
         run["probe_results"].append(body)
         evaluations = sum(1 for r in run["probe_results"] if r.get("probe_set") == body.get("probe_set"))
         return 200, {}, {"ok": True, "evaluations": evaluations}
+
+    def _probe_embeddings(self, run: Dict[str, Any], body: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
+        """Contract §20: rows of 16-bit floats, the same layer and width at every evaluation of a set, the same step
+        again replacing it, and at most 200 evaluations of a set in one run."""
+
+        def bad(param: str, message: str) -> Tuple[int, Dict[str, str], Any]:
+            return _error(400, "invalid_embedding", message, param=param)
+
+        probe_set = self.probe_sets.get(str(body.get("probe_set")))
+        if probe_set is None:
+            return _error(404, "probe_set_not_found", "no such probe set")
+        rows, dim, step = body.get("rows"), body.get("dim"), body.get("step")
+        if not isinstance(step, int) or isinstance(step, bool) or step < 0:
+            return bad("step", "a step")
+        if not isinstance(rows, int) or not 1 <= rows <= min(5000, probe_set["size"]):
+            return bad("rows", "rows of the set's first examples, 5,000 at most")
+        if not isinstance(dim, int) or not 2 <= dim <= 64:
+            return bad("dim", "2 to 64 numbers a row")
+        if not isinstance(body.get("layer"), str) or not body["layer"]:
+            return bad("layer", "the layer's name")
+        if body.get("encoding") != "f16" or body.get("projection") not in ("none", "gaussian-64-seed0"):
+            return bad("encoding", "f16, projected or not")
+        if not isinstance(body.get("source_dim"), int) or body["source_dim"] < dim:
+            return bad("source_dim", "the layer's own width")
+        try:
+            data = base64.b64decode(body.get("data") or "", validate=True)
+        except ValueError:
+            return bad("data", "base64")
+        if len(data) != rows * dim * 2:
+            return bad("data", f"{rows} rows of {dim} 16-bit floats")
+        held = run.setdefault("probe_embeddings", [])
+        same = [e for e in held if e["probe_set"] == body["probe_set"]]
+        for name in ("layer", "dim"):
+            if same and same[0][name] != body[name]:
+                return bad(name, f"this set's earlier evaluations have another {name}")
+        if not any(e["step"] == step for e in same) and len(same) >= self.embedding_evaluations:
+            return bad("step", f"A run keeps at most {self.embedding_evaluations} evaluations of a probe set's embeddings.")
+        held[:] = [e for e in held if not (e["probe_set"] == body["probe_set"] and e["step"] == step)] + [body]
+        return 200, {}, {"ok": True, "evaluations": sum(1 for e in held if e["probe_set"] == body["probe_set"])}
 
     def _models(self, method: str, parts: List[str], query: Dict[str, List[str]], content: bytes) -> Tuple[int, Dict[str, str], Any]:
         if not parts:
@@ -538,6 +585,7 @@ class FakeKaimei:
             "patches": [],
             "checkpoints": [],
             "probe_results": [],
+            "probe_embeddings": [],
             "sweep": None,
             "model": None if self.create_ignores_model else body.get("model"),
         }
@@ -874,6 +922,28 @@ class FakeKaimei:
         elif body.get("line") is not None and body.get("resolution") not in (None, [len(body["line"]["alpha"])]):
             # As the API: a line's resolution is [points].
             return _error(400, "invalid_landscape", "resolution", param="resolution")
+        insets = body.get("insets")
+        if insets is not None:
+            # Contract §18: planes only, at most 8, each grid checked like the main one, 1,048,576 cells in all.
+            if grid is None or not isinstance(insets, list) or len(insets) > 8:
+                return _error(400, "invalid_landscape", "at most 8 insets, on a plane", param="insets")
+            cells = len(grid["x"]) * len(grid["y"])
+            for index, inset in enumerate(insets):
+                where = f"insets[{index}]"
+                found = inset.get("grid") if isinstance(inset, dict) else None
+                if not isinstance(found, dict) or not (2 <= len(found.get("x") or []) <= 2048 and 2 <= len(found.get("y") or []) <= 2048):
+                    return _error(400, "invalid_landscape", "an inset's grid", param=f"{where}.grid")
+                wide, high = len(found["x"]), len(found["y"])
+                if len(found.get("loss") or []) != high or any(len(row) != wide for row in found["loss"]):
+                    return _error(400, "invalid_landscape", "an inset's grid shape", param=f"{where}.grid.loss")
+                ranges = inset.get("ranges")
+                if not (isinstance(ranges, list) and len(ranges) == 2 and all(isinstance(r, list) and len(r) == 2 for r in ranges)):
+                    return _error(400, "invalid_landscape", "an inset's ranges", param=f"{where}.ranges")
+                if inset.get("label") is not None and not (isinstance(inset["label"], str) and len(inset["label"]) <= 120):
+                    return _error(400, "invalid_landscape", "an inset's label", param=f"{where}.label")
+                cells += wide * high
+            if cells > 1_048_576:
+                return _error(400, "invalid_landscape", "at most 1,048,576 cells in all", param="insets")
         if self.quota_landscapes is not None and len(run["landscapes"]) >= self.quota_landscapes:
             return 403, {}, {"error": {"type": "permission_error", "code": "quota_exceeded", "message": "Landscapes per run used up.", "param": "training_landscapes", "details": {"used": len(run["landscapes"]), "limit": self.quota_landscapes, "plan": "free"}}}
         stored = dict(body, object="landscape", id=f"lsc_{len(run['landscapes']) + 1}")

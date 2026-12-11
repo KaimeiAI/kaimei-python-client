@@ -864,6 +864,13 @@ shapes, never weights), `run.checkpoint(model)`, `run.probe(examples, labels)`, 
 `run.policy(stop_on=["non_finite"])`, which stops the run when such a finding arrives, even offline. `kaimei.log`,
 `kaimei.finish` and `kaimei.run` act on the current run.
 
+**How long the run is.** `kaimei.init(total_steps=3510)`, or `run.expect(steps=3510)` once you know, says how many
+steps the run is expected to take; Kaimei shows its progress and the time left from it. The adapters say it
+themselves where their framework knows, unless you have: Lightning (`estimated_stepping_batches`), Hugging Face
+(`max_steps`), Keras (a fit's batches times its epochs), LightGBM, and XGBoost and CatBoost under `kaimei.autolog()`
+(the rounds asked for), and Stable-Baselines3 (`total_timesteps`). It travels as the summary value `total_steps`, so
+an API from before it shows it there.
+
 ### Sync modes
 
 | `sync=` | During training | When the run reaches Kaimei | If the process dies |
@@ -963,6 +970,17 @@ inputs finds them there and uploads nothing. With checkpoints recorded as `run.c
 the dashboard's Checkpoints tab then shows a strip of one example explained by each checkpoint's model, and how much
 each checkpoint relies on each input. Pass a dict named after the model's inputs (a DataFrame's columns are its
 names); one array feeds a model with one input, or a table's columns in order. An API too old for it is said once.
+
+**Embeddings.** `run.probe(examples, labels, embed=True)` also records, in the same forward pass as the predictions,
+what the model's last `Linear` layer reads for each example (what the head sees); `embed="<module name>"` records
+that module's output instead. A tensor of more than two dimensions is averaged to one row of features for each
+example (`[N, T, D]` to `[N, D]`, a convolution's `[N, C, H, W]` or `[N, C, L]` to `[N, C]`; the kind of the layer,
+or of the last layer in a named block, says where the features are), and one wider than 64 is projected to
+64 numbers by a fixed random matrix, the same at every evaluation, so Kaimei can draw the examples as one cloud that
+moves over training. Only the set's first 5,000 examples are sent, as 16-bit floats, for at most 200 evaluations of a
+run. On a PyTorch model the layer is read by a forward hook that is on the model only while the probe's own forward
+pass runs; a Keras model built from layers (Sequential or functional) works too. A layer that can't be read, or an
+API from before this, is said once, and the predictions go on as before.
 
 ### Sweeps
 
@@ -1123,7 +1141,7 @@ run.landscape("random-plane", loss=loss, data=val_set)               # now: a 31
 | Kind | What it computes |
 | --- | --- |
 | `"random-plane"` | the loss on a grid over two random directions, normalised filter by filter (Li et al. 2018) |
-| `"trajectory"` (`"pca-plane"`) | up to 40 snapshots kept on disk in 16 bits during training; the plane of their two leading principal directions, the snapshots' exact positions on it, the share of movement it explains, and the grid |
+| `"trajectory"` (`"pca-plane"`) | up to 40 snapshots kept on disk in 16 bits during training; the plane of their two leading principal directions, the snapshots' exact positions on it (and their coordinate along the third direction, `z`), the share of movement each direction explains, the grid, and a finer grid around the path's end |
 | `"line"` | the loss from `start` (`"init"`, a state dict or a file) to `end` (default: the weights at that moment) |
 | `"hessian"` | top eigenvalues (Lanczos), trace (Hutchinson) and spectral density (stochastic Lanczos quadrature) |
 | `"sharpness"`, `"noise-scale"`, `"step-probe"` | `landscape/sharpness` and `stability_line`, `landscape/noise_scale` (McCandlish et al. 2018), `landscape/step_probe/x<k>` series |
@@ -1133,6 +1151,27 @@ Grids, lines and spectra are written to the journal and uploaded like everything
 whose parameters can be read and set takes part: PyTorch modules, Keras models, JAX pytrees, scikit-learn
 coefficients, scipy-style vectors, or an object with `params()`, `set_params(arrays)` and `loss(batch)`. A landscape
 is a slice through two of millions of directions: an illustration, not a proof.
+
+**Batch norm.** A PyTorch layer that keeps running statistics (batch norm, or instance norm made to track them) is
+evaluated on each evaluation batch's own statistics, as it was while the weights were trained, and everything else
+in evaluation mode (dropout off): `batchnorm="batch"`, the default. The running statistics describe the final
+weights only, and a landscape evaluates other weights: on them (`batchnorm="running"`, what every version up to
+0.25.0 did) the early snapshots of a trajectory and the far corners of a grid read losses the run never had, into the
+thousands or not finite. A layer you froze (in eval mode while the model trains) stays on its running statistics, as
+it trains, and so does a batch of one example, which has none of its own. Leave the model's mode to the landscape: a
+loss function that calls `model.eval()` itself gets the running statistics, and is told so once. Parameters, buffers
+(running means and variances, `num_batches_tracked`) and every module's mode are put back bit for bit. Each
+landscape's `stats.batchnorm` says which statistics it was evaluated on. Keras models are evaluated on their moving
+statistics (`"running"`): Keras takes `training=` for the whole call, so batch statistics would turn dropout on with
+them.
+
+**Zoom levels.** The end of a trajectory is often smaller than one cell of the grid that holds its start, so a
+trajectory plane comes at two zoom levels (`levels=2`): the grid over the whole path, and an inset on the same plane
+and at the same resolution around the final point, sized to hold the last quarter of the snapshots. `levels=3` adds
+the last sixteenth (a path too short for a level gets fewer), `levels=1` is the grid alone, and a random plane takes
+`levels` too (1 by default; each inset spans a quarter of the one before). When the path leaves its plane, every
+trajectory point also has `z`, its coordinate along the third principal direction, and `explained_variance` a third
+share; the grid stays on the first two directions.
 
 ### The `kaimei` command
 
@@ -1149,10 +1188,14 @@ kaimei landscape --run RUN --checkpoints ./ckpt --loss train:loss_fn --data trai
 
 `kaimei landscape` computes a landscape from saved checkpoints on any machine and attaches it to a run: `--loss` is
 `loss_fn(params, batch)` over a checkpoint's parameter dict (or `loss_fn(model, batch)` with `--model
-module:make_model`), `--data` the evaluation data.
+module:make_model`), `--data` the evaluation data. With `--model`, batch-norm layers are evaluated on each batch's
+own statistics (`--batchnorm running` for the last checkpoint's running statistics); `--levels N` sets a plane's
+zoom levels.
 
 `client.runs` lists, reads, updates, stops, deletes and exports runs from code that already holds a client, and
-reads per-layer matrices (`layers`), distributions and landscapes.
+reads per-layer matrices (`layers`), distributions and landscapes, the story Kaimei tells of a run (`story`: its
+phases, the moments worth a look, a headline and a verdict), and a probe set's predictions and a layer's
+representations over training (`probe_dynamics`, `probe_embeddings`).
 
 ## Resources
 
