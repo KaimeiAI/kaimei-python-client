@@ -69,6 +69,21 @@ def test_a_folder_is_logged_versioned_and_used(fake, tmp_path: Path) -> None:
     assert fake.artifact_uses == [(again.id, version["id"])]
 
 
+def test_file_types_come_from_pythons_own_table_on_every_computer(fake, tmp_path: Path, monkeypatch) -> None:
+    # Windows' registry told mimetypes.guess_type that a .csv is application/vnd.ms-excel (Excel's), and the
+    # artifact's file list said so. The table the client reads is Python's own, whatever the computer registered.
+    import mimetypes
+
+    monkeypatch.setitem(mimetypes.types_map, ".csv", "application/vnd.ms-excel")
+    monkeypatch.setattr(mimetypes, "guess_type", lambda *args, **kwargs: ("application/vnd.ms-excel", None))
+    run = _start(fake, tmp_path)
+    run.log_artifact(_dataset(tmp_path / "digits"), name="digits")
+    run.finish(timeout=10.0)
+    [version] = list(fake.artifact_versions.values())
+    types = {e["path"]: e["content_type"] for e in version["manifest"]}
+    assert types == {"images/a.png": "image/png", "images/b.png": "image/png", "labels.csv": "text/csv"}
+
+
 def test_only_missing_files_are_sent_and_a_new_version_moves_latest(fake, tmp_path: Path) -> None:
     data = _dataset(tmp_path / "set")
     run = _start(fake, tmp_path)

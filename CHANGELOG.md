@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **An artifact's files had the type another program registered on Windows.** `run.log_artifact` took each file's
+  type from `mimetypes.guess_type`, which reads Windows' registry, so with Excel installed a `.csv` was listed as
+  `application/vnd.ms-excel` in the console's file list. The client now reads Python's own table, the same on every
+  computer: a `.csv` is `text/csv` wherever it is logged. Versions already logged keep the type they were given.
+
 ## 0.28.0 — 2026-12-10
 
 For Kaimei API 1.21.0 and its Training Studio (contract §18, §20, §22). Any API works: an older one keeps a plane's grid and leaves its

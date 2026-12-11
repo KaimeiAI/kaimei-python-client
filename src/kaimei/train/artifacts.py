@@ -71,6 +71,10 @@ DOWNLOAD_TRIES = 3
 
 Entry = Dict[str, Any]
 
+#: File types from Python's own table, the same on every computer. ``mimetypes.guess_type`` also reads Windows'
+#: registry, which gives some files another program's type (a ``.csv`` became ``application/vnd.ms-excel``).
+_CONTENT_TYPES = mimetypes.MimeTypes()
+
 
 # --- logging a version ---------------------------------------------------------------------------------------------
 
@@ -182,7 +186,7 @@ def stage(
             warn_once(f"artifact-size:{name}", "Kaimei: %s in artifact %r is over 5 GB; not logged.", path, name)
             return None
         sha, size = _copy_hashing(file, folder)
-        content_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        content_type = _CONTENT_TYPES.guess_type(path)[0] or "application/octet-stream"
         manifest.append({"path": path, "size": size, "sha256": sha, "content_type": content_type})
     manifest.extend(dict(entry) for entry in references)
     manifest.sort(key=lambda e: e["path"])
