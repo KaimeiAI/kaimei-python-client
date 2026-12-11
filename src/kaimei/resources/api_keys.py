@@ -2,12 +2,17 @@ from __future__ import annotations
 
 from typing import Iterable, Optional
 
-from ._base import Resource, compact
+from ._base import Page, Resource, compact
 
 
 class APIKeys(Resource):
-    def list(self):
-        return self._get("/v1/api-keys")
+    def list(self, *, limit: int = 50, offset: int = 0) -> Page:
+        """The workspace's keys, newest first, as a page (``limit`` up to 200).
+
+        From API version 2026-12-09 the API answers a page like every other list; an older API, or a workspace on
+        an older version with ``Kaimei(api_version=None)``, answers every key at once, which comes back as one page.
+        """
+        return self._page("/v1/api-keys", {"limit": limit, "offset": offset})
 
     def create(
         self,

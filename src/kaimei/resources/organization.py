@@ -22,8 +22,20 @@ class Organization(Resource):
         body = {"name": name, "slug": slug, "settings": dict(settings) if settings else None}
         return self._patch("/v1/organization", compact(body))
 
-    def overview(self):
-        return self._get("/v1/organization/overview")
+    def overview(self, *, environment: Optional[str] = None):
+        """The workspace's dashboard. ``environment`` is the traffic its counts and pulse read: ``"live"``,
+        ``"test"`` or ``"all"`` (Kaimei API 1.20.0); left out, that of the caller's own key."""
+        return self._get("/v1/organization/overview", compact({"environment": environment}) or None)
+
+    def api_version(self) -> Optional[str]:
+        """The dated API version the workspace is pinned to (Kaimei API 1.20.0): what answers a request that does
+        not name one. This client names one with every request unless made with ``api_version=None``."""
+        return self.retrieve().get("api_version")
+
+    def set_api_version(self, version: str) -> APIObject:
+        """Pin the workspace to a dated API version, such as ``"2026-12-09"`` (owners and admins; Kaimei API
+        1.20.0). Requests that name no version are answered under it from then on. Returns the organization."""
+        return self.update(settings={"api_version": version})
 
     def delete(
         self,

@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.27.0 — 2026-12-10
+
+For Kaimei API 1.20.0, which dates its versions. The client asks for the version it is written for, `2026-12-09`, with
+every request; an older API ignores that, and every call works against it as with 0.26.0.
+
+### Added
+
+- **Dated API versions.** Every request sends `Kaimei-Version: 2026-12-09` (`kaimei.API_VERSION`), so the client is
+  answered the same way whatever version its workspace is pinned to. `Kaimei(api_version="2026-12-08")` asks for
+  another, and `api_version=None` sends none, so the workspace's pinned version answers. `client.last_api_version`
+  is the version the latest answer was given under, and an error's `api_version` the one it was given under.
+  `organization.api_version()` reads the workspace's pinned version and `organization.set_api_version(version)` moves
+  it (owners and admins).
+- **Test traffic apart from live traffic.** The reads built from logged predictions take `environment="live"`,
+  `"test"` or `"all"`: `predictions.list`, `decisions.list`, `models.stats`, `performance`, `pr_curve`, `monitoring`,
+  `population`, `alpha`, `compare` (with `source="predictions"`), `similar`, `organization.overview`,
+  `projects.list` and `projects.retrieve` (with `include="summary"`) and `projects.overview`. It is sent only when
+  given; left out, the API reads the traffic of the caller's own kind of key.
+- **Model aliases.** `models.aliases(model)` lists a lineage's aliases, `models.set_alias(model, name, target)` points
+  one at a version (making it if new), `models.rollback_alias(model, name)` points it back where it was, and
+  `models.delete_alias(model, name)` removes it. `"credit-risk@prod"` names the version an alias points at anywhere
+  a model is asked for.
+- `predictions.delete(prediction_id, reason=None)` deletes a logged prediction, as `decisions.delete` does.
+- `models.list(sort=...)`: `"-updated_at"` (the default), `"created_at"`, `"-created_at"`, `"name"` or `"-name"`.
+- `api_keys.list(limit=..., offset=...)`.
+
+### Changed
+
+- **`api_keys.list()` returns a page** (`keys.data`, `keys.total`, `keys.has_more`, `keys.auto_paging_iter()`), as
+  every other list does, instead of a list of keys; under 2026-12-09 the API answers a page. An API that answers
+  every key at once (an older one, or a workspace pinned to 2026-12-08 with `api_version=None`) comes back as one
+  page. Code that iterated the list should iterate `keys.data` or `keys.auto_paging_iter()`.
+- **Under 2026-12-09 a test key reads test traffic.** Counts, monitoring, performance and the other reads of logged
+  traffic show what keys of the caller's own kind logged: a `km_test_` key's calls no longer show live traffic, nor
+  a live key's test traffic. Pass `environment="all"` for both, or `api_version="2026-12-08"` for the old behaviour.
+- **Under 2026-12-09 an unknown filter value is an error** (`422 invalid_filter_value`, naming the values there are)
+  instead of an empty page: an analysis `status`, an explanation `method`, an insight `type` or `severity`, a
+  prediction `source` and an invitation `status`. The client itself sends only values the API knows.
+- `models.upload_reference_data(..., mode="append")` sends the rows to `POST /v1/models/{model}/reference-data/rows`,
+  as `PUT` with `mode="append"` is deprecated in 1.20.0; against an API without that route it sends the `PUT` as
+  before. Uploading a model's reference data in pieces appends this way.
+- An error's `request_id` is read from its body (`error.request_id`, API 1.20.0) when the `X-Request-Id` header is
+  missing, as when a proxy drops it.
+
 ## 0.26.0 — 2026-12-10
 
 For Kaimei API 1.19.0: training runs linked to registered models. Against an older API, `kaimei.init(model=)` links the

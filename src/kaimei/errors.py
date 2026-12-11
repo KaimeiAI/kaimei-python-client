@@ -19,6 +19,7 @@ class KaimeiError(Exception):
         details: Optional[Dict[str, Any]] = None,
         request_id: Optional[str] = None,
         retry_after: Optional[float] = None,
+        api_version: Optional[str] = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -27,10 +28,13 @@ class KaimeiError(Exception):
         self.param = param
         self.status_code = status_code
         self.details = details or {}
-        #: The API's ``X-Request-Id`` for the request, to quote when asking for help with it.
+        #: The API's ``X-Request-Id`` for the request, to quote when asking for help with it. From API 1.20.0 the
+        #: error's body carries it too, which is read when a proxy dropped the header.
         self.request_id = request_id
         #: Seconds the API asked the caller to wait before trying again (``Retry-After``), when it said.
         self.retry_after = retry_after
+        #: The dated API version the error was given under (``Kaimei-Version``, API 1.20.0), when it said.
+        self.api_version = api_version
 
     def __str__(self) -> str:
         parts = [self.message]
@@ -79,8 +83,9 @@ def error_from_response(status_code: int, body: Any, headers: Optional[Mapping[s
         "param": err.get("param"),
         "status_code": status_code,
         "details": err.get("details") or {},
-        "request_id": (headers or {}).get("X-Request-Id"),
+        "request_id": (headers or {}).get("X-Request-Id") or _text(err.get("request_id")),
         "retry_after": _seconds((headers or {}).get("Retry-After")),
+        "api_version": (headers or {}).get("Kaimei-Version"),
     }
     if status_code == 401 or err.get("type") == "authentication_error":
         return AuthenticationError(message, **kwargs)
@@ -91,6 +96,10 @@ def error_from_response(status_code: int, body: Any, headers: Optional[Mapping[s
     if status_code == 429 or err.get("type") == "rate_limit_error":
         return RateLimitError(message, **kwargs)
     return APIStatusError(message, **kwargs)
+
+
+def _text(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and value else None
 
 
 def _seconds(value: Optional[str]) -> Optional[float]:
