@@ -205,8 +205,23 @@ def test_ensembles_and_meta_estimators_run_and_match(build):
 
     modules = {"calibration": calibration, "ensemble": ensemble, "linear": linear_model, "multiclass": multiclass, "svm": svm, "tree": tree}
     estimator = build(modules).fit(X, y)
+    if isinstance(estimator, calibration.CalibratedClassifierCV) and _sklearn_version() >= (1, 10):
+        spec = estimator_to_spec(estimator, feature_names=NAMES)
+        if not spec_is_executable(spec):
+            # scikit-learn 1.10 calibrates a member's probabilities, not its score. Running that needs API 1.19.0's
+            # logit calibrators (client 0.26.0); until then the client's check sees the difference and draws it.
+            assert "wasn't shown to match" in spec["summary"]
+            return
     spec = _matches_its_library(estimator)
     assert verify(spec, estimator, NAMES) is True
+
+
+def _sklearn_version() -> tuple:
+    import re
+
+    import sklearn
+
+    return tuple(int(part) for part in re.findall(r"\d+", sklearn.__version__)[:2])
 
 
 def test_a_hard_vote_runs_and_picks_the_same_labels():
