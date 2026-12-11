@@ -55,16 +55,25 @@ class Decisions(Resource):
         explained: Optional[bool] = None,
         limit: int = 20,
         offset: int = 0,
+        environment: Optional[str] = None,
     ) -> Page:
         """Logged decisions, newest first, each with whether an explanation is stored for it.
 
         ``q`` finds decisions whose id starts with the text, whatever its case (API 1.12.0; before it, the text
         anywhere in the id). ``explained=False`` lists the
-        decisions that still have no explanation.
+        decisions that still have no explanation. ``environment`` is ``"live"``, ``"test"`` or ``"all"`` traffic
+        (Kaimei API 1.20.0); left out, that of the caller's own kind of key.
         """
         return self._page(
             "/v1/decisions",
-            {"model": model, "q": q, "explained": explained, "limit": limit, "offset": offset},
+            {
+                "model": model,
+                "q": q,
+                "explained": explained,
+                "limit": limit,
+                "offset": offset,
+                "environment": environment,
+            },
         )
 
     def iterate(self, **params: Any) -> Iterator[Any]:

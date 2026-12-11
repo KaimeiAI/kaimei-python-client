@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import warnings
@@ -955,9 +956,24 @@ def _stacking(
     )
 
 
-def _calibrator_config(calibrator: Any) -> Dict[str, Any]:
+def _calibration_reads_probabilities() -> bool:
+    """Whether this scikit-learn calibrates a member's probabilities when it has them, rather than its score.
+
+    From 1.10 it does, and a sigmoid then takes the probabilities' logit; before, it read the score first and gave a
+    sigmoid whatever it read.
+    """
+    import sklearn
+
+    found = re.match(r"(\d+)\.(\d+)", str(getattr(sklearn, "__version__", "")))
+    return found is not None and (int(found.group(1)), int(found.group(2))) >= (1, 10)
+
+
+def _calibrator_config(calibrator: Any, logit: bool = False) -> Dict[str, Any]:
     if hasattr(calibrator, "a_") and hasattr(calibrator, "b_"):
-        return {"kind": "sigmoid", "a": float(calibrator.a_), "b": float(calibrator.b_)}
+        config: Dict[str, Any] = {"kind": "sigmoid", "a": float(calibrator.a_), "b": float(calibrator.b_)}
+        if logit:
+            config["logit"] = True
+        return config
     if hasattr(calibrator, "X_thresholds_") and hasattr(calibrator, "y_thresholds_"):
         return {
             "kind": "isotonic",
@@ -972,12 +988,16 @@ def _calibrated(
 ) -> Dict[str, Any]:
     specs: List[Dict[str, Any]] = []
     folds: List[Dict[str, Any]] = []
+    probabilities = _calibration_reads_probabilities()
+    prefer = ["predict_proba", "decision_function"] if probabilities else ["decision_function", "predict_proba"]
     for index, fold in enumerate(estimator.calibrated_classifiers_):
         inner: Any = getattr(fold, "estimator", None)
         if type(inner).__name__ == "FrozenEstimator":
             inner = inner.estimator
-        specs.append(_response_member(inner, names, framework, extract, ["decision_function", "predict_proba"]))
-        folds.append({"member": index, "calibrators": [_calibrator_config(item) for item in fold.calibrators]})
+        specs.append(_response_member(inner, names, framework, extract, prefer))
+        logit = probabilities and callable(_safe(inner, "predict_proba"))
+        calibrators = [_calibrator_config(item, logit) for item in fold.calibrators]
+        folds.append({"member": index, "calibrators": calibrators})
     labels = _labels(estimator) or []
     config = {"op": "calibrated", "folds": folds, "classes": len(labels)}
     return _composite(
@@ -1463,6 +1483,13 @@ def _libsvm_two_class(first: Any) -> Any:
     return out
 
 
+def _logit(probability: Any) -> Any:
+    """A probability's logit as scikit-learn 1.10 gives it to a sigmoid calibrator: clipped to (eps, 1 - eps) first."""
+    eps = np.finfo(float).eps
+    clipped = np.clip(np.asarray(probability, dtype=float), eps, 1.0 - eps)
+    return np.log(clipped / (1.0 - clipped))
+
+
 def _evaluate_calibrated(
     config: Mapping[str, Any], run: Callable[[int, Mapping[str, Any]], Any], rows: Mapping[str, Any], n: int
 ) -> Any:
@@ -1470,6 +1497,8 @@ def _evaluate_calibrated(
 
     def apply(calibrator: Mapping[str, Any], response: Any) -> Any:
         if calibrator["kind"] == "sigmoid":
+            if calibrator.get("logit"):
+                response = _logit(response)
             return 1.0 / (
                 1.0 + np.exp(np.clip(float(calibrator["a"]) * response + float(calibrator["b"]), -700.0, 700.0))
             )

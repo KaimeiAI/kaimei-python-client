@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Mapping, Optional, Union
 import httpx
 
 from ._http import (
+    API_VERSION,
     DEFAULT_BASE_URL,
     DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_TIMEOUT,
@@ -35,7 +36,7 @@ from .resources.sweeps import Sweeps
 if TYPE_CHECKING:
     from .logger import BackgroundLogger
 
-__version__ = "0.25.0"
+__version__ = "0.28.0"
 
 
 class Kaimei:
@@ -56,6 +57,12 @@ class Kaimei:
     Credentials are read from ``KAIMEI_API_KEY`` (and optionally
     ``KAIMEI_BASE_URL``) when not passed explicitly, and failing those from what
     ``kaimei login`` stored.
+
+    Every request asks for the dated API version this client is written for
+    (``kaimei.API_VERSION``, sent as ``Kaimei-Version``), so it is answered the same way
+    whatever version its workspace is pinned to. ``api_version="2026-12-08"`` asks for another;
+    ``api_version=None`` sends none, and the workspace's pinned version answers. An API before
+    1.20.0 ignores it.
     """
 
     def __init__(
@@ -68,6 +75,7 @@ class Kaimei:
         default_headers: Optional[Mapping[str, str]] = None,
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         max_retry_wait: float = MAX_RETRY_WAIT,
+        api_version: Optional[str] = API_VERSION,
     ) -> None:
         key = api_key if api_key is not None else os.environ.get("KAIMEI_API_KEY")
         saved: Mapping[str, Any] = {}
@@ -87,7 +95,10 @@ class Kaimei:
             extra_headers=default_headers,
             connect_timeout=connect_timeout,
             max_retry_wait=max_retry_wait,
+            api_version=api_version,
         )
+        #: The dated API version asked for with every request (``Kaimei-Version``), or None for the workspace's own.
+        self.api_version = api_version
         self.explanations = Explanations(self)
         self.decisions = Decisions(self)
         self.reason_tables = ReasonTables(self)
@@ -110,6 +121,12 @@ class Kaimei:
     @property
     def base_url(self) -> str:
         return self._transport.base_url
+
+    @property
+    def last_api_version(self) -> Optional[str]:
+        """The dated API version the latest answer was given under, as its ``Kaimei-Version`` header said (Kaimei
+        API 1.20.0). None until an answer names one; with ``api_version=None``, the workspace's pinned version."""
+        return self._transport.answered_version
 
     def use_token(self, token: str) -> None:
         """Switch the Authorization header (used after ``auth.login`` / ``auth.signup``)."""

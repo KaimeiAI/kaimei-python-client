@@ -18,6 +18,7 @@ Then::
 from typing import TYPE_CHECKING, Any
 
 from . import display
+from ._http import API_VERSION
 from ._objects import APIObject, Page
 from .client import Kaimei, __version__
 from .curves import threshold_for
@@ -98,5 +99,6 @@ __all__ = [
     "estimator_to_spec",
     "threshold_for",
     "verify_stream_signature",
+    "API_VERSION",
     "__version__",
 ]

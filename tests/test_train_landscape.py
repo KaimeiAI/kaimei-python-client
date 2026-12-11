@@ -9,6 +9,8 @@ import json
 import os
 import sys
 import textwrap
+import threading
+import time
 from pathlib import Path
 from typing import Any, List
 
@@ -377,6 +379,39 @@ def test_run_landscape_on_schedules_and_at_the_end(tmp_path: Path) -> None:
     timed = [e for e in journal["events"] if e["kind"] == "custom" and e["payload"].get("name") == "landscape"]
     assert {e["payload"]["landscape"] for e in timed} == {"step-probe", "sharpness", "pca-plane", "line", "random-plane"}
     assert all(e["payload"]["compute_seconds"] >= 0 for e in timed)
+
+
+def test_trajectory_snapshots_are_written_off_the_training_thread(tmp_path: Path, monkeypatch: Any) -> None:
+    # 0.25.0 wrote each snapshot on the training thread: ResNet-50 trained 24% slower while its trajectory was young.
+    torch, model, data, loss = _torch_setup()
+    from kaimei.train.landscape.snapshots import Snapshots
+
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+    run = kaimei.init(dir=tmp_path, sync="offline", detail="metrics", **QUIET)
+    run.watch(model, optimizer)
+    release, writers = threading.Event(), []
+    add = Snapshots.add
+
+    def held(self: Any, step: int, arrays: Any) -> bool:
+        writers.append((step, threading.current_thread().name))
+        if len(writers) == 2:
+            release.wait(30)  # the writer holds the snapshot of the 10th update (step 9) until training is done
+        return add(self, step, arrays)
+
+    monkeypatch.setattr(Snapshots, "add", held)
+    run.landscape("trajectory", at="end", loss=loss, data=data, batch_size=16, resolution=5)
+    began = time.perf_counter()
+    _train(torch, run, model, optimizer, data, steps=40)
+    assert time.perf_counter() - began < 20  # training never waited for the writer
+    assert [step for step, _name in writers] == [0, 9]  # the snapshots due meanwhile waited instead
+    assert {name for _step, name in writers} == {"kaimei-landscape-snapshots"}
+    job = run._landscapes.jobs[0]
+    assert job.snap_every >= 20 and job.due  # behind: the default schedule slowed down
+    release.set()
+    run.finish()
+    pca = read_journals(find_journals(tmp_path))["landscapes"][0]
+    assert pca["kind"] == "pca-plane" and [p["step"] for p in pca["trajectory"]][:2] == [0, 9]
+    assert pca["trajectory"][-1]["step"] == 40
 
 
 def test_landscapes_upload_live_with_retries(fake, tmp_path: Path) -> None:

@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.28.0 — 2026-12-10
 
-For the Training Studio (contract §18, §20, §22). Any API works: an older one keeps a plane's grid and leaves its
+For Kaimei API 1.21.0 and its Training Studio (contract §18, §20, §22). Any API works: an older one keeps a plane's grid and leaves its
 insets and third coordinate out, shows a run's expected length among its summary values only, and has no route for
 probe embeddings, which the client says once and stops sending.
 
@@ -54,22 +54,6 @@ probe embeddings, which the client says once and stops sending.
 
 ### Added
 
-- **Runs linked to registered models.** `kaimei.init(..., model="credit-risk")` (a slug, an id or a model object)
-  links the run when it is created: `model` goes in the create body the journal keeps, so `sync="after"`, offline
-  runs and `kaimei sync` link it too, and a resumed run given another model is relinked. A model the workspace lacks
-  is said once and the run is recorded unlinked; against an API from before `model` on create, the client links the
-  run with a `PATCH` instead. `run.link_model(model)` links it at any time (`None` unlinks), through the journal like
-  `run.name = ...`, and `run.finish(model=)` takes a model object too.
-- **`run.register_checkpoint(checkpoint, *, name=None, slug=None, project=None, description=None, link=True)`**
-  makes a checkpoint's model (what `run.checkpoint(...)` returned, or a `ckp_…` id) a registered model and returns
-  it: listed, counted in the plan's models and kept when the run is deleted, linked to the run by default. It waits
-  (`timeout=120`) for the uploader to have sent the checkpoint and its structure; a `sync="after"` run sends them when
-  it finishes, so it is called after `run.finish()` there. Kaimei must be able to run the checkpoint, so record it
-  with `upload="structure"`; one recorded with the default `upload="auto"` has its weights summarised and is refused
-  (`checkpoint_not_runnable`). Unlike logging it raises: the API's refusal as a `KaimeiError` with its `code`, and
-  `RuntimeError` offline, without an API key, or when the checkpoint wasn't sent in time.
-  `client.runs.checkpoints(run_id)` and `client.runs.register_checkpoint(run_id, checkpoint_id, ...)` call the routes
-  directly. The register route and `model` on create need the API release after 1.18.0.
 - **Zoom levels of a plane.** `run.landscape("trajectory", at="end", levels=2)` (2 is the default; `levels=1` is the
   single grid as before) adds `insets` to the landscape: finer grids on the same plane and directions, at the same
   resolution, centred on the final point. Each is sized to hold the last quarter of the snapshots (the next level
@@ -111,6 +95,104 @@ probe embeddings, which the client says once and stops sending.
   404).
 - **`client.runs.delete_landscape(run_id, landscape_id)`** removes a landscape, so one this release computes can
   take the place of a wrong one on a plan that keeps a single landscape a run (the API release after 1.18.0).
+
+## 0.27.0 — 2026-12-10
+
+For Kaimei API 1.20.0, which dates its versions. The client asks for the version it is written for, `2026-12-09`, with
+every request; an older API ignores that, and every call works against it as with 0.26.0.
+
+### Added
+
+- **Dated API versions.** Every request sends `Kaimei-Version: 2026-12-09` (`kaimei.API_VERSION`), so the client is
+  answered the same way whatever version its workspace is pinned to. `Kaimei(api_version="2026-12-08")` asks for
+  another, and `api_version=None` sends none, so the workspace's pinned version answers. `client.last_api_version`
+  is the version the latest answer was given under, and an error's `api_version` the one it was given under.
+  `organization.api_version()` reads the workspace's pinned version and `organization.set_api_version(version)` moves
+  it (owners and admins).
+- **Test traffic apart from live traffic.** The reads built from logged predictions take `environment="live"`,
+  `"test"` or `"all"`: `predictions.list`, `decisions.list`, `models.stats`, `performance`, `pr_curve`, `monitoring`,
+  `population`, `alpha`, `compare` (with `source="predictions"`), `similar`, `organization.overview`,
+  `projects.list` and `projects.retrieve` (with `include="summary"`) and `projects.overview`. It is sent only when
+  given; left out, the API reads the traffic of the caller's own kind of key.
+- **Model aliases.** `models.aliases(model)` lists a lineage's aliases, `models.set_alias(model, name, target)` points
+  one at a version (making it if new), `models.rollback_alias(model, name)` points it back where it was, and
+  `models.delete_alias(model, name)` removes it. `"credit-risk@prod"` names the version an alias points at anywhere
+  a model is asked for.
+- `predictions.delete(prediction_id, reason=None)` deletes a logged prediction, as `decisions.delete` does.
+- `models.list(sort=...)`: `"-updated_at"` (the default), `"created_at"`, `"-created_at"`, `"name"` or `"-name"`.
+- `api_keys.list(limit=..., offset=...)`.
+
+### Changed
+
+- **`api_keys.list()` returns a page** (`keys.data`, `keys.total`, `keys.has_more`, `keys.auto_paging_iter()`), as
+  every other list does, instead of a list of keys; under 2026-12-09 the API answers a page. An API that answers
+  every key at once (an older one, or a workspace pinned to 2026-12-08 with `api_version=None`) comes back as one
+  page. Code that iterated the list should iterate `keys.data` or `keys.auto_paging_iter()`.
+- **Under 2026-12-09 a test key reads test traffic.** Counts, monitoring, performance and the other reads of logged
+  traffic show what keys of the caller's own kind logged: a `km_test_` key's calls no longer show live traffic, nor
+  a live key's test traffic. Pass `environment="all"` for both, or `api_version="2026-12-08"` for the old behaviour.
+- **Under 2026-12-09 an unknown filter value is an error** (`422 invalid_filter_value`, naming the values there are)
+  instead of an empty page: an analysis `status`, an explanation `method`, an insight `type` or `severity`, a
+  prediction `source` and an invitation `status`. The client itself sends only values the API knows.
+- `models.upload_reference_data(..., mode="append")` sends the rows to `POST /v1/models/{model}/reference-data/rows`,
+  as `PUT` with `mode="append"` is deprecated in 1.20.0; against an API without that route it sends the `PUT` as
+  before. Uploading a model's reference data in pieces appends this way.
+- An error's `request_id` is read from its body (`error.request_id`, API 1.20.0) when the `X-Request-Id` header is
+  missing, as when a proxy drops it.
+
+## 0.26.0 — 2026-12-10
+
+For Kaimei API 1.19.0: training runs linked to registered models. Against an older API, `kaimei.init(model=)` links the
+run with a `PATCH` instead and `run.register_checkpoint` is refused, as the API lacks the route.
+
+### Added
+
+- **Runs linked to registered models.** `kaimei.init(..., model="credit-risk")` (a slug, an id or a model object)
+  links the run when it is created: `model` goes in the create body the journal keeps, so `sync="after"`, offline
+  runs and `kaimei sync` link it too, and a resumed run given another model is relinked. A model the workspace lacks
+  is said once and the run is recorded unlinked; against an API from before `model` on create, the client links the
+  run with a `PATCH` instead. `run.link_model(model)` links it at any time (`None` unlinks), through the journal like
+  `run.name = ...`, and `run.finish(model=)` takes a model object too.
+- **`run.register_checkpoint(checkpoint, *, name=None, slug=None, project=None, description=None, link=True)`**
+  makes a checkpoint's model (what `run.checkpoint(...)` returned, or a `ckp_…` id) a registered model and returns
+  it: listed, counted in the plan's models and kept when the run is deleted, linked to the run by default. It waits
+  (`timeout=120`) for the uploader to have sent the checkpoint and its structure; a `sync="after"` run sends them when
+  it finishes, so it is called after `run.finish()` there. Kaimei must be able to run the checkpoint, so record it
+  with `upload="structure"` (and a classifier's task, `structure={"task": ...}`, or it is read as a regression that
+  doesn't match the model's own answers); one recorded with the default `upload="auto"` has its weights summarised and
+  is refused (`checkpoint_not_runnable`). Unlike logging it raises: the API's refusal as a `KaimeiError` with its `code`, and
+  `RuntimeError` offline, without an API key, or when the checkpoint wasn't sent in time.
+  `client.runs.checkpoints(run_id)` and `client.runs.register_checkpoint(run_id, checkpoint_id, ...)` call the routes
+  directly. The register route needs API 1.19.0.
+
+### Fixed
+
+- **Calibrated classifiers under scikit-learn 1.10.** scikit-learn 1.10 (2026-12-09) calibrates a member's
+  probabilities when it has them, rather than its score, and gives a sigmoid calibrator their logit. The client read
+  every `CalibratedClassifierCV` the old way, so one fitted under 1.10 was uploaded drawn, not run. It now reads the
+  model the way the installed scikit-learn calibrates it and marks such a sigmoid `"logit": true`, which API 1.19.0
+  runs; an older API ignores it, finds the model's answers differ and calls it drawn, not run, as before. The tests no
+  longer need `PassiveAggressiveClassifier`, which 1.10 removed.
+
+## 0.25.1 — 2026-12-10
+
+For Kaimei API 1.18.0, like 0.25.0. scikit-learn 1.10 (released 2026-12-09) calibrates a `CalibratedClassifierCV`
+member's probabilities rather than its score, so under it such a model is uploaded drawn, not run: the client's
+check catches the difference. Client 0.26.0, for API 1.19.0, runs it.
+
+### Fixed
+
+- **A trajectory landscape no longer slows training down.** `run.landscape("trajectory")` takes a snapshot of the
+  weights every 10 updates at first, and each one was copied, compared with the first and written to disk on the
+  training thread: ResNet-50 on an RTX 5070 trained 24% slower (115 ms an update instead of 93) until the snapshots
+  thinned out. Now the training thread only starts the copy and a writer thread does the rest. A PyTorch model's
+  weights go to pinned host memory without waiting, the GPU copying them before the next update changes them. The
+  same run trains at 93 ms an update, with the same 33 snapshots. The default schedule also stays under the 3%
+  overhead budget the internals keep to. It doubles its interval when copying the weights costs the training thread
+  more than that. It also doubles when the writer is still busy with the last snapshot; the next snapshot is then
+  taken at the first update after the writer is free, and training does not wait. `every=<steps>` keeps its steps,
+  waiting for the writer if it must. A model with over 1 GiB of weights is copied to ordinary host memory, which the
+  training thread waits for (the default schedule then slows down to stay within the budget).
 
 ## 0.25.0 — 2026-12-09
 

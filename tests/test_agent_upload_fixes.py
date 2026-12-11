@@ -130,10 +130,10 @@ def as_rows(table):
 
 
 def classifiers():
+    from sklearn import linear_model
     from sklearn.ensemble import RandomForestClassifier
     from sklearn.linear_model import (
         LogisticRegression,
-        PassiveAggressiveClassifier,
         Perceptron,
         RidgeClassifier,
         SGDClassifier,
@@ -141,6 +141,8 @@ def classifiers():
     from sklearn.naive_bayes import GaussianNB
     from sklearn.svm import SVC, LinearSVC, NuSVC
 
+    # scikit-learn 1.10 removed PassiveAggressiveClassifier.
+    passive = getattr(linear_model, "PassiveAggressiveClassifier", None)
     return [
         # Without probabilities: their files give scores, which a ZipMap pairs with the classes all the same.
         ("SVC", lambda: SVC(), 2, True),
@@ -150,7 +152,7 @@ def classifiers():
         ("SGD hinge", lambda: SGDClassifier(random_state=0), 2, True),
         ("SGD hinge", lambda: SGDClassifier(random_state=0), 3, True),
         ("Perceptron", lambda: Perceptron(), 2, True),
-        ("PassiveAggressive", lambda: PassiveAggressiveClassifier(random_state=0), 3, True),
+        *([("PassiveAggressive", lambda: passive(random_state=0), 3, True)] if passive is not None else []),
         ("LinearSVC", lambda: LinearSVC(), 2, True),
         ("Ridge", lambda: RidgeClassifier(), 3, True),
         ("SVC", lambda: SVC(), 2, False),
