@@ -69,6 +69,15 @@ run with a `PATCH` instead and `run.register_checkpoint` is refused, as the API 
   `client.runs.checkpoints(run_id)` and `client.runs.register_checkpoint(run_id, checkpoint_id, ...)` call the routes
   directly. The register route needs API 1.19.0.
 
+### Fixed
+
+- **Calibrated classifiers under scikit-learn 1.10.** scikit-learn 1.10 (2026-12-09) calibrates a member's
+  probabilities when it has them, rather than its score, and gives a sigmoid calibrator their logit. The client read
+  every `CalibratedClassifierCV` the old way, so one fitted under 1.10 was uploaded drawn, not run. It now reads the
+  model the way the installed scikit-learn calibrates it and marks such a sigmoid `"logit": true`, which API 1.19.0
+  runs; an older API ignores it, finds the model's answers differ and calls it drawn, not run, as before. The tests no
+  longer need `PassiveAggressiveClassifier`, which 1.10 removed.
+
 ## 0.25.0 — 2026-12-09
 
 For Kaimei API 1.18.0: sweeps, versioned artifacts, large files in object storage and checkpoint filmstrips, and
