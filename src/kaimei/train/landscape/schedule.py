@@ -9,7 +9,11 @@ seconds it took.
 Schedules: ``every=<steps>`` counts the updates of the model's optimizer (PyTorch); ``every="epoch"`` follows the
 run's epoch events (any framework: ``run.log(..., epoch=)`` and every adapter record them); ``at="end"`` computes when
 the run finishes. A trajectory plane collects its snapshots meanwhile: every ``every`` updates (or epochs), or by
-default every 10 updates at first, the interval doubling each time the 40 kept snapshots are thinned.
+default every 10 updates at first, the interval doubling each time the 40 kept snapshots are thinned. Snapshots are
+written off the training thread (:mod:`.collector`). The default schedule also stays under the overhead budget
+(:data:`~kaimei.train.capture.internals.OVERHEAD` of step time): it doubles its interval when copying the weights
+costs the training thread more, and when the writer is still busy with the last snapshot, whose next one waits for
+it at the following updates rather than holding training up. ``every=<steps>`` keeps its steps, waiting if it must.
 """
 
 from __future__ import annotations
@@ -20,6 +24,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from .._util import log, warn_once
+from ..capture.internals import OVERHEAD
+from .collector import Collector
 from .data import EvalSet, fixed_batches
 from .methods import STEP_MULTIPLES, compute, noise_scale, probe_key, step_probe, top_eigenvalues
 from .models import Model, TorchModel, as_model
@@ -81,8 +87,15 @@ class Job:
         self.count = 0
         self.before: Any = None
         self.snapshots: Optional[Snapshots] = None
+        self.collector: Optional[Collector] = None
         self.snap_every: Optional[int] = None
         self.snap_count = 0
+        #: The default schedule's snapshots are governed (see the module's docstring); ``every=`` ones are not.
+        self.governed = False
+        #: A snapshot fell due while the writer was busy: it is taken at the first update the writer is free at.
+        self.due = False
+        self.snap_cost: Optional[float] = None
+        self._pace = threading.Lock()
         self.start_vector: Any = None
         self.start_step: Optional[int] = None
         if kind == "pca-plane":
@@ -97,20 +110,51 @@ class Job:
         dtype = str(self.options.pop("snapshot_dtype", "float16"))
         limit = int(self.options.pop("snapshots", 40))
         self.snapshots = Snapshots(folder, self.model.names, self.model.shapes(), limit=limit, dtype=dtype)
+        self.collector = Collector(self.snapshots, self.model, self._slow_down)
         if isinstance(self.every, int):
             self.snap_every = self.every
         elif self.every is None and isinstance(self.model, TorchModel):
             self.snap_every = SNAPSHOT_EVERY
+            self.governed = True
         self.snapshot(self.scheduler.step_now())
 
-    def snapshot(self, step: int) -> None:
-        if self.snapshots is None:
+    def _slow_down(self) -> None:
+        """Double the interval of the snapshots (after thinning, or to stay under the overhead budget)."""
+        with self._pace:
+            if self.snap_every is not None:
+                self.snap_every *= 2
+
+    def snapshot(self, step: int, wait: bool = True) -> bool:
+        """Take a snapshot at ``step``; False when the writer is busy and ``wait`` is False (nothing was taken)."""
+        if self.collector is None:
+            return True
+        began = time.perf_counter()
+        if not self.collector.take(step, wait):
+            return False
+        self.snap_count += 1
+        if self.snap_count > 1:  # the first pays once for what later ones reuse (pinned memory, kernels)
+            seconds = time.perf_counter() - began
+            self.snap_cost = seconds if self.snap_cost is None else 0.7 * self.snap_cost + 0.3 * seconds
+        return True
+
+    def snapshot_due(self, step: int, step_time: Optional[float]) -> None:
+        """The optimizer made an update with a snapshot due (``self.due``): take it, or, for the default schedule,
+        leave it due while the writer is busy, slowing down once; and slow down when copying costs over the budget."""
+        if not self.governed:
+            self.snapshot(step)
+            self.due = False
             return
-        thinned = self.snapshots.add(step, self.model.numpy(self.model.get()))
-        if thinned and self.snap_every is not None and not isinstance(self.every, int):
-            self.snap_every *= 2
-        elif thinned and isinstance(self.every, int) and self.snap_every is not None:
-            self.snap_every *= 2
+        assert self.collector is not None
+        if self.collector.busy:
+            if not self.due:
+                self._slow_down()
+            self.due = True
+            return
+        self.due = False
+        self.snapshot(step, wait=False)
+        every = self.snap_every
+        if self.snap_cost is not None and step_time and every and self.snap_cost > OVERHEAD * every * step_time:
+            self._slow_down()
 
     # --- lines ------------------------------------------------------------------------------------------------------------
 
@@ -151,6 +195,8 @@ class Job:
         if kind in UPLOADED:
             extra: Dict[str, Any] = {}
             if kind == "pca-plane":
+                if self.collector is not None:
+                    self.collector.flush()
                 extra["snapshots"] = self.snapshots
             if kind == "line":
                 end_vector, end_step = self._point(self.end)
@@ -218,6 +264,9 @@ class Scheduler:
         self._counts: Dict[int, int] = {}
         self._pending_step: Optional[int] = None
         self._busy = False
+        #: Seconds from one optimizer step's end (its hooks done) to the next's: the training time of an update.
+        self._step_time: Optional[float] = None
+        self._last_post: Optional[float] = None
 
     # --- what the run knows --------------------------------------------------------------------------------------------
 
@@ -303,6 +352,16 @@ class Scheduler:
     def _post(self, optimizer: Any, args: Any, kwargs: Any) -> None:
         if self._busy or getattr(self.run, "finished", False):
             return
+        began = time.perf_counter()
+        if self._last_post is not None:
+            seconds = began - self._last_post
+            self._step_time = seconds if self._step_time is None else 0.8 * self._step_time + 0.2 * seconds
+        try:
+            self._post_jobs(optimizer)
+        finally:
+            self._last_post = time.perf_counter()
+
+    def _post_jobs(self, optimizer: Any) -> None:
         step = self._pending_step if self._pending_step is not None else self.step_now()
         for job in list(self.jobs):
             try:
@@ -311,8 +370,8 @@ class Scheduler:
                 n = self._counts.get(id(job), 0) + 1
                 self._counts[id(job)] = n
                 if job.kind == "pca-plane":
-                    if job.snap_every and n % job.snap_every == 0:
-                        job.snapshot(step)
+                    if job.due or (job.snap_every and n % job.snap_every == 0):
+                        job.snapshot_due(step, self._step_time)
                     continue
                 if not isinstance(job.every, int) or n % job.every != 0:
                     continue
@@ -367,6 +426,9 @@ class Scheduler:
                 handle.remove()
             except Exception:  # noqa: BLE001
                 pass
+        for job in list(self.jobs):
+            if job.collector is not None:
+                job.collector.close()
 
 
 def landscape(run: Any, kind: str, *, every: Union[None, int, str] = None, at: Optional[str] = None, **options: Any) -> Any:
