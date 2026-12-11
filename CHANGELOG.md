@@ -80,7 +80,9 @@ run with a `PATCH` instead and `run.register_checkpoint` is refused, as the API 
 
 ## 0.25.1 — 2026-12-10
 
-For Kaimei API 1.18.0, like 0.25.0.
+For Kaimei API 1.18.0, like 0.25.0. scikit-learn 1.10 (released 2026-12-09) calibrates a `CalibratedClassifierCV`
+member's probabilities rather than its score, so under it such a model is uploaded drawn, not run: the client's
+check catches the difference. Client 0.26.0, for API 1.19.0, runs it.
 
 ### Fixed
 
