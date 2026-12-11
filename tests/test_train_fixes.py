@@ -754,8 +754,11 @@ def test_large_bodies_are_gzipped_only_on_the_routes_kaimei_reads_gzip_on(tmp_pa
     sizes = {(method, path): size for method, path, _gz, size in fake.encodings}
     assert sizes[("POST", "/v1/runs")] > 16 * 1024 and sizes[("PATCH", f"/v1/runs/{run.id}")] > 16 * 1024
     assert not [e for e in fake.encodings if e[2] and U.gzip_route(e[0], e[1]) is None]  # never a 415
-    records = [gz for method, path, gz, _size in fake.encodings if path.endswith("/records")]
-    assert records and all(records)  # still gzipped after the large create and PATCH
+    records = [(gz, size) for method, path, gz, size in fake.encodings if path.endswith("/records")]
+    assert any(gz for gz, _size in records)  # still gzipped after the large create and PATCH
+    # A batch goes plain only when it is too small to be worth it: how the records split into batches depends on the
+    # uploader's timing, and on a slow CI machine the first one was small ([False, True]).
+    assert all(gz or size <= U.GZIP_ABOVE for gz, size in records), records
 
 
 def test_gzip_routes() -> None:
