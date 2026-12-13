@@ -254,9 +254,39 @@ METRIC_SHORT = {
     "macro_precision": "macro precision",
     "macro_recall": "macro recall",
     "mae": "MAE",
+    "rmse": "RMSE",
+    "micro_f1": "micro F1",
+    "macro_f1": "macro F1",
+    "subset_accuracy": "exact-set accuracy",
+    "hamming_loss": "Hamming loss",
+    "rouge_l": "ROUGE-L",
+    "token_f1": "token F1",
+    "exact_match": "exact match",
+    "next_token_accuracy": "next-word accuracy",
+    "map_50": "mAP@0.5",
+    "precision_50": "precision@0.5",
+    "recall_50": "recall@0.5",
+    "mean_iou": "mean IoU",
+    "count_mae": "count error",
+    "pixel_accuracy": "pixel accuracy",
+    "mean_dice": "mean Dice",
+    "adjusted_rand": "adjusted Rand",
+    "normalized_mutual_info": "NMI",
+    "purity": "purity",
+    "agreement": "agreement",
+    "knn_accuracy": "nearest-neighbour accuracy",
+    "recall_at_5": "recall@5",
+    "mrr": "MRR",
+    "silhouette": "silhouette",
+    "psnr": "PSNR",
+    "cosine": "cosine",
 }
 #: Measures written as a share of rows.
-SHARE_METRICS = frozenset({"accuracy", "precision", "recall", "macro_precision", "macro_recall"})
+SHARE_METRICS = frozenset({
+    "accuracy", "precision", "recall", "macro_precision", "macro_recall", "micro_f1", "macro_f1", "subset_accuracy",
+    "exact_match", "next_token_accuracy", "precision_50", "recall_50", "pixel_accuracy", "agreement", "purity",
+    "knn_accuracy", "recall_at_5",
+})
 #: A JSON array longer than this, or any nested one, is elided in the card's JSON view.
 _JSON_ARRAY_LIMIT = 12
 

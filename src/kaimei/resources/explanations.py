@@ -24,6 +24,7 @@ class Explanations(Resource):
         base_value: Optional[float] = None,
         metadata: Optional[Mapping[str, Any]] = None,
         idempotency_key: Optional[str] = None,
+        readout: Optional[Mapping[str, Any]] = None,
         **extra: Any,
     ):
         """Create an explanation.
@@ -39,6 +40,11 @@ class Explanations(Resource):
         side; 4, or 8 for images 64 pixels or larger), and for Grad-CAM ``layer`` (a node id;
         default: the last convolutional feature map). Image explanations return
         ``options["heatmap"]``, a grid in ``[-1, 1]`` (``[0, 1]`` for Grad-CAM) covering the image.
+
+        ``readout`` says which one number is explained when the model answers with something else (Kaimei API
+        1.22.0): ``{"kind": ..., "class": ..., "slot": ...}``, e.g. ``{"kind": "share", "class": "scratch"}`` for a
+        segmentation, ``{"kind": "slot", "slot": 17}`` for one of a detector's boxes, ``{"kind": "closeness"}`` for a
+        clustering. It goes in ``options["readout"]``; the model's profile lists the kinds (``profile.readouts``).
         """
         row = dict(input)
         if attributions is None:
@@ -48,7 +54,7 @@ class Explanations(Resource):
             "input": row,
             "prediction_id": prediction_id,
             "method": method,
-            "options": dict(options) if options else None,
+            "options": _with_readout(options, readout),
             "attributions": dict(attributions) if attributions else None,
             "output": output,
             "base_value": base_value,
@@ -164,3 +170,11 @@ class Explanations(Resource):
     def iterate(self, **params: Any) -> Iterator[Any]:
         params.pop("offset", None)
         return self._iter("/v1/explanations", params)
+
+
+def _with_readout(options: Optional[Mapping[str, Any]], readout: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    """``options`` with ``readout`` in it (an explicit ``readout`` wins over one inside ``options``)."""
+    merged = dict(options) if options else {}
+    if readout is not None:
+        merged["readout"] = dict(readout)
+    return merged or None

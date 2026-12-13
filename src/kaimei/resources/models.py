@@ -47,6 +47,12 @@ from ..structure import (
 )
 from ._base import Page, Resource, compact
 
+#: A tensor whose compressed bytes pass this goes in parts to an API that keeps them (1.22.0), so that no request
+#: comes near the 100 MB a proxy such as Cloudflare takes in one body, or its 100-second wait for an answer.
+TENSOR_PART_BYTES = 32 * 1024 * 1024
+#: The most parts the API takes for one tensor.
+MAX_TENSOR_PARTS = 64
+
 
 def _plainly_named(X: Any, estimator: Any) -> bool:
     """Whether ``X`` names the model: a table, and an estimator with no names of its own for its order to match."""
@@ -1355,17 +1361,58 @@ class Models(Resource):
                 progress("tensors", index, len(items))
             shape = ",".join(str(int(dim)) for dim in getattr(array, "shape", ()) or (len(array),))
             kind = dtype or tensor_dtype(array)
+            body = encode_tensor(array, kind)
+            pieces = self._pieces(array, len(body))
+            if pieces:
+                # Too large for one request (Kaimei API 1.22.0): slices of its first axis, each compressed on its own.
+                for part, piece in enumerate(pieces):
+                    answer = self._client._request(
+                        "PUT",
+                        f"/v1/models/{model}/structure/tensors/{key}",
+                        params={"shape": shape, "dtype": kind, "compression": "zlib", "part": part, "parts": len(pieces)},
+                        content=encode_tensor(piece, kind),
+                    )
+                results.append(answer)
+                continue
             results.append(
                 self._client._request(
                     "PUT",
                     f"/v1/models/{model}/structure/tensors/{key}",
                     params={"shape": shape, "dtype": kind, "compression": "zlib"},
-                    content=encode_tensor(array, kind),
+                    content=body,
                 )
             )
         if progress:
             progress("tensors", len(items), len(items))
         return results
+
+    def _pieces(self, array: Any, encoded: int) -> Optional[List[Any]]:
+        """Slices of ``array``'s first axis to send it in, when its ``encoded`` bytes are more than one request should
+        carry and the API takes a tensor in parts (1.22.0); otherwise ``None`` (sent whole)."""
+        if encoded <= TENSOR_PART_BYTES:
+            return None
+        import math
+
+        import numpy
+
+        values = numpy.asarray(array)
+        parts = min(MAX_TENSOR_PARTS, max(2, math.ceil(encoded / (TENSOR_PART_BYTES * 0.9))))
+        if values.ndim == 0 or values.shape[0] < parts or not self._takes_parts():
+            return None
+        return list(numpy.array_split(values, parts, axis=0))
+
+    def _takes_parts(self) -> bool:
+        """Whether the API keeps a tensor sent in parts (1.22.0), asked once."""
+        known = getattr(self, "_parts_known", None)
+        if known is None:
+            try:
+                version = str(self._client._request("GET", "/health").get("version") or "0")
+                numbers_ = [int(part) for part in re.findall(r"\d+", version)[:2]]
+                known = tuple(numbers_) >= (1, 22)
+            except Exception:  # noqa: BLE001 - an API that doesn't say: send whole, as before
+                known = False
+            self._parts_known = known
+        return bool(known)
 
     def tensors(self, model: str):
         """Binary tensors uploaded for this model, with shapes, sizes and statistics."""
