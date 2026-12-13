@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.29.0 — 2026-12-13
+
+For Kaimei API 1.22.0: outcomes, performance, analyses and explanations for every task. Works with older APIs as
+0.28.2 does; there they refuse what they always refused.
+
+### Added
+
+- **`readout=` on `analyses.create` and `explanations.create`**: which one number an analysis or explanation is
+  about when the model answers with something else (labels, a text, boxes, a mask, a group, an embedding, a tensor),
+  e.g. `readout={"kind": "share", "class": "scratch"}` for a segmentation or `{"kind": "slot", "slot": 17}` for one of
+  a detector's boxes. It goes in `options["readout"]`; the model's profile lists the kinds it offers.
+- **Outcomes in a task's own form** go through `predictions.log_actuals` and `predictions.create(actual=...)` as they
+  are: a list of labels, a text, a list of boxes, a mask, a group, a tensor. A NumPy array (a mask, a tensor) is sent
+  as nested lists.
+- **Large tensors go in parts.** A tensor whose compressed bytes pass 32 MB is sent as slices of its first axis, each
+  in its own request, to an API that keeps a tensor in parts (1.22.0), so a language model with a large embedding
+  table uploads through Cloudflare's 100 MB and 100-second limits. An older API gets it whole, as before.
+- **The new measures in notebooks and tables**: `display` and the performance cards name and format each task's
+  measures (micro F1, ROUGE-L, mAP@0.5, mean IoU, adjusted Rand, nearest-neighbour accuracy, RMSE and the rest), and
+  a performance series' table has their columns.
+
 ## 0.28.2 — 2026-12-13
 
 A classifier's checkpoint is read as a classifier, so it can be registered without saying its task. Works with any

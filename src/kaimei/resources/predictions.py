@@ -197,9 +197,11 @@ def _actual_items(actuals: Any) -> List[Dict[str, Any]]:
 
 
 def _plain(value: Any) -> Any:
-    """NumPy scalars as Python ones."""
+    """NumPy scalars as Python ones, and NumPy arrays (a mask, a tensor, a set of boxes) as nested lists."""
     if hasattr(value, "item") and callable(value.item) and getattr(value, "ndim", 0) == 0:
         return value.item()
+    if hasattr(value, "tolist") and callable(value.tolist) and getattr(value, "ndim", 0) > 0:
+        return value.tolist()
     return value
 
 

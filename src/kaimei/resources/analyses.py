@@ -16,10 +16,18 @@ class Analyses(Resource):
         type: str = "full",
         options: Optional[Mapping[str, Any]] = None,
         idempotency_key: Optional[str] = None,
+        readout: Optional[Mapping[str, Any]] = None,
     ):
         """Start an analysis. Sent with an Idempotency-Key (yours, or one made for the call), so a retry after a
-        timeout gets the analysis already started back instead of a second one (Kaimei API 1.10.0)."""
-        body = compact({"model": model, "type": type, "options": dict(options) if options else None})
+        timeout gets the analysis already started back instead of a second one (Kaimei API 1.10.0).
+
+        ``readout`` says which one number the analysis is about when the model answers with something else (Kaimei
+        API 1.22.0): ``{"kind": "label", "class": "herg_cardiotoxicity"}`` for a multi-label model, ``{"kind": "count"}``
+        for a detector, ``{"kind": "closeness", "class": "Champions"}`` for a clustering. Left out, each task's default."""
+        merged = dict(options) if options else {}
+        if readout is not None:
+            merged["readout"] = dict(readout)
+        body = compact({"model": model, "type": type, "options": merged or None})
         return self._post("/v1/analyses", body, idempotency_key=idempotency_key or new_idempotency_key())
 
     def retrieve(self, analysis_id: str):
