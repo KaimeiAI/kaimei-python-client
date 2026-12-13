@@ -29,6 +29,7 @@ import weakref
 from typing import Any, Dict, List, Optional
 
 from .._values import Deferred
+from ..task_hint import from_grad_fn
 from . import Patches
 
 _patches = Patches()
@@ -177,6 +178,9 @@ def _drive(run: Any) -> None:
 #: The attribute ``GradScaler.scale`` leaves on the tensor it returns: the loss as the loop computed it, before scaling.
 UNSCALED = "_kaimei_unscaled"
 
+#: The backward passes whose loss is searched for the loss function, until one names it.
+LOSS_TASK_READS = 8
+
 
 def _wrap_backward(original: Any) -> Any:
     def backward(self: Any, gradient: Any = None, retain_graph: Any = None, create_graph: bool = False, inputs: Any = None) -> Any:
@@ -188,6 +192,10 @@ def _wrap_backward(original: Any) -> Any:
                     # with no torch.optim step never clears this list, and its run.log calls keep moving the step.
                     if run._driver is None:
                         _local.mark = (weakref.ref(run), run.step)
+                    if run._loss_task is None and run._loss_task_reads < LOSS_TASK_READS:
+                        # The loss function says the model's task (task_hint), for reading its checkpoints.
+                        run._loss_task_reads += 1
+                        run._loss_task = from_grad_fn(self)
                     losses = _losses()
                     if len(losses) < MAX_LOSSES:
                         # With mixed precision the loop calls scaler.scale(loss).backward(): the loss is the one

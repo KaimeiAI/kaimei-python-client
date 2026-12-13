@@ -6,7 +6,9 @@ series at that step) and a ``checkpoint`` event. ``upload`` says what else goes:
 - ``"auto"`` (the default): the model's Kaimei structure with every weight summarised as its shape and statistics
   (``weights="summary"``), so Anatomy draws that checkpoint and no weight value leaves the machine; plus the probe
   sets' predictions computed here.
-- ``"structure"``: the structure with its weights, so Kaimei can run that checkpoint on new inputs.
+- ``"structure"``: the structure with its weights, so Kaimei can run that checkpoint on new inputs. A network given
+  no task (``structure={"task": ...}``) is read as a classifier when the run knows it is one (:mod:`.task_hint`):
+  read as a regression, one with several outputs can't be run.
 - ``"results"``: only the probe sets' predictions computed here.
 - ``"none"``: the metrics and the local path of your own checkpoint file (``path=``).
 
@@ -106,6 +108,28 @@ def load_extraction(directory: Path, header: Mapping[str, Any]) -> Any:
     return Extraction(spec=saved["spec"], tensors=tensors)
 
 
+def _read_as_classifier(run: "Run", model: Any, options: Mapping[str, Any], extraction: Any) -> Any:
+    """A network read without its task comes out a regression: Kaimei can't run one with several outputs, and one with
+    a single logit reports raw scores. When the run says the model is a classifier (:mod:`.task_hint`), read it again
+    as one, and keep that reading if Kaimei can run it."""
+    from ..structure import extract_structure, spec_is_executable
+    from .task_hint import REGRESSION, candidates
+
+    if extraction.spec.get("task") != REGRESSION:
+        return extraction
+    for task in candidates(run, model):
+        if task == REGRESSION:
+            break
+        try:
+            again = extract_structure(model, **{**options, "task": task})
+        except Exception:  # noqa: BLE001 - the regression reading stands
+            log.debug("Kaimei: reading the checkpoint as %s failed", task, exc_info=True)
+            continue
+        if again.spec.get("task") == task and spec_is_executable(again.spec):
+            return again
+    return extraction
+
+
 def take(
     run: "Run",
     model: Any,
@@ -133,6 +157,8 @@ def take(
             from ..structure import extract_structure
 
             extraction = extract_structure(model, **options)
+            if "task" not in options and options.get("weights") == "full":
+                extraction = _read_as_classifier(run, model, options, extraction)
             files = _structure_files(run, ref, extraction)
         except Exception as exc:  # noqa: BLE001 - a checkpoint never stops training
             warn_once(
