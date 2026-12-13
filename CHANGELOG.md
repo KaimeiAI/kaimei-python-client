@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.28.2 — 2026-12-13
+
+A classifier's checkpoint is read as a classifier, so it can be registered without saying its task. Works with any
+Kaimei API, like 0.28.1.
+
+### Fixed
+
+- **A classifier's checkpoint was read as a regression.** `run.checkpoint(model, upload="structure")` read a network
+  it wasn't told the task of as a regression. Kaimei can't run a regression of several outputs, so the checkpoint
+  was drawn, not run, and `run.register_checkpoint` refused it (`checkpoint_not_runnable`); one with a single logit
+  reported raw scores. When the run knows the model is a classifier, its checkpoint is now read as one, and kept
+  that way only if Kaimei can run it. The run knows from:
+  - the loss `kaimei.autolog()` saw in a PyTorch backward pass (cross-entropy or negative log-likelihood:
+    multiclass; binary cross-entropy: binary; mean squared, smooth L1 or Huber error: a regression, left as it is);
+  - a Keras model's compiled loss, or a loss module the model keeps (`loss`, `loss_fn` or `criterion`);
+  - a loss module given to `run.landscape(loss=...)`;
+  - a probe set given its classes.
+  `structure={"task": ...}` still decides when given, and a checkpoint whose weights are summarised (the default
+  `upload="auto"`) is read as before.
+
 ## 0.28.1 — 2026-12-11
 
 An artifact's file types, the same on every computer. Works with any Kaimei API, like 0.28.0 (API 1.21.1 adds a

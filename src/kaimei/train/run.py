@@ -416,6 +416,9 @@ class Run(Listener):
         self._dirty = False
         self._models: List[Any] = []
         self._probes: List[Probe] = []
+        #: The task the loss training used says (task_hint), read from the first backward passes or a landscape's loss.
+        self._loss_task: Optional[str] = None
+        self._loss_task_reads = 0
         self._last_values: Dict[str, Tuple[int, float]] = {}
         self._checkpoints = 0
         self._last_model: Any = None
@@ -937,6 +940,10 @@ class Run(Listener):
         ``"running"``: on their running statistics). Grids and lines go to Kaimei as landscapes; sharpness, noise
         scale and step probes as ``landscape/*`` series."""
         from .landscape.schedule import landscape as _landscape
+        from .task_hint import from_criterion
+
+        if self._loss_task is None:
+            self._loss_task = from_criterion(options.get("loss"))
 
         return _landscape(self, kind, every=every, at=at, **options)
 
@@ -1120,9 +1127,12 @@ class Run(Listener):
         is the run's and ``description`` names the run and step; with ``link`` (default) the run is linked to it.
 
         Kaimei has to be able to run the checkpoint, so record it with ``run.checkpoint(model, upload="structure")``:
-        the default ``upload="auto"`` summarises the weights, and Kaimei refuses it (``checkpoint_not_runnable``). Give a
-        classifier's task too (``structure={"task": "multiclass_classification"}``): read without it, a model is taken
-        for a regression, Kaimei's run of it doesn't match its own answers, and it is refused the same way.
+        the default ``upload="auto"`` summarises the weights, and Kaimei refuses it (``checkpoint_not_runnable``). A
+        classifier is read as one when the run knows it is one: from the loss ``kaimei.autolog()`` saw in training,
+        a Keras model's compiled loss, a loss module given to ``run.landscape`` or kept by the model, or a probe set
+        given its classes. When none of those says so, give the task (``structure={"task":
+        "multiclass_classification"}``): read as a regression, a network with several outputs can't be run, and it
+        is refused the same way.
 
         Unlike logging, this asks Kaimei now. It first waits, up to ``timeout`` seconds, for the uploader to have sent
         the checkpoint and its structure (a ``sync="after"`` run sends them when it finishes, so call this after
