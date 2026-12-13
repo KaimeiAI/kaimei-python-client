@@ -20,7 +20,7 @@ reading as it was.
 
 from __future__ import annotations
 
-from typing import Any, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 MULTICLASS = "multiclass_classification"
 BINARY = "binary_classification"
@@ -71,12 +71,14 @@ def from_grad_fn(loss: Any, limit: int = LIMIT) -> Optional[str]:
     """The task a scalar loss's autograd graph says: the first loss function met walking back from it, breadth first."""
     try:
         queue: List[Any] = [loss.grad_fn]
-        seen: Set[int] = set()
+        # Each node met is kept, not only its id: PyTorch makes a node's Python object afresh once the last one
+        # is gone, and the memory of a dropped one goes to the next, so a bare id can come back as another node.
+        seen: Dict[int, Any] = {}
         while queue and len(seen) < limit:
             node = queue.pop(0)
             if node is None or id(node) in seen:
                 continue
-            seen.add(id(node))
+            seen[id(node)] = node
             name = type(node).__name__
             for prefix, task in _GRAD_FNS:
                 if name.startswith(prefix):

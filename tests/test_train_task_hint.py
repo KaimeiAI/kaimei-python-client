@@ -24,6 +24,9 @@ def test_a_loss_says_its_task_through_what_is_added_to_it() -> None:
     y, yb = torch.randint(0, 3, (8,)), torch.randint(0, 2, (8, 1)).float()
     assert T.from_grad_fn(F.cross_entropy(logits, y)) == T.MULTICLASS
     assert T.from_grad_fn(F.cross_entropy(logits, y, label_smoothing=0.1)) == T.MULTICLASS
+    for _ in range(50):  # read the same every time, though PyTorch hands a dropped node's memory to the next
+        smoothed = F.cross_entropy(logits, y, label_smoothing=0.1) + 0.01 * (w**2).sum()
+        assert T.from_grad_fn(smoothed) == T.MULTICLASS
     assert T.from_grad_fn(F.cross_entropy(logits, F.softmax(torch.randn(8, 3), 1))) == T.MULTICLASS  # soft targets
     assert T.from_grad_fn(F.cross_entropy(logits, y) + 0.01 * (w**2).sum()) == T.MULTICLASS  # with a regulariser
     assert T.from_grad_fn(F.cross_entropy(logits, y) / 4 * 1024.0) == T.MULTICLASS  # accumulated, loss-scaled
