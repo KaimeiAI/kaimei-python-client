@@ -448,6 +448,7 @@ def made(request):
 
 
 RUNS = httpx.Response(200, json={"runnable": True, "summary": ""})
+READ = httpx.Response(200, json={"object": "model", "id": "mdl_1", "slug": "m", "runnable": True})
 
 
 class RuleApi:
@@ -899,6 +900,7 @@ def test_a_write_that_fails_after_the_upload_is_a_warning_that_names_the_model(c
     stand_in(monkeypatch, binary_graph(), onnx_bytes=b"onnx bytes")
     api.post("/v1/models").mock(side_effect=made)
     api.get("/v1/models/mdl_1/structure").mock(return_value=RUNS)
+    api.get("/v1/models/mdl_1").mock(return_value=READ)  # read again once its reference rows are up
     rows = api.put("/v1/models/mdl_1/reference-data").mock(return_value=httpx.Response(200, json={"rows": 1, "rejected": 0}))
     stored = api.put("/v1/models/m1/structure").mock(return_value=httpx.Response(200, json={"object": "model.structure"}))
     gone = tmp_path / "taken away" / "m.onnx"
@@ -1157,6 +1159,7 @@ def test_reference_rows_are_read_from_the_columns_the_features_are_read_from(cli
     stand_in(monkeypatch, spec)
     api.post("/v1/models").mock(side_effect=made)
     api.get("/v1/models/mdl_1/structure").mock(return_value=RUNS)
+    api.get("/v1/models/mdl_1").mock(return_value=READ)  # read again once its reference rows are up
     rows = api.put("/v1/models/mdl_1/reference-data").mock(return_value=httpx.Response(200, json={"rows": 2, "rejected": 0}))
     table = np.array([[10.0, 11.0, 12.0, 13.0], [20.0, 21.0, 22.0, 23.0]])
     sent = lambda: json.loads(rows.calls.last.request.content)["rows"]  # noqa: E731
@@ -1593,6 +1596,7 @@ def test_a_table_of_another_width_is_said_to_be_x_not_names_the_caller_never_gav
     assert len(api.calls) == 0  # refused before anything is made
     create = api.post("/v1/models").mock(side_effect=made)
     api.get("/v1/models/mdl_1/structure").mock(return_value=RUNS)
+    api.get("/v1/models/mdl_1").mock(return_value=READ)  # read again once its reference rows are up
     api.put("/v1/models/mdl_1/reference-data").mock(return_value=httpx.Response(200, json={"rows": 20, "rejected": 0}))
     client.models.upload(LogisticRegression().fit(X, YES_NO), name="m", X=wide[["a", "b", "c", "d"]])
     assert [item["name"] for item in json.loads(create.calls.last.request.content)["features"]] == ["a", "b", "c", "d"]
