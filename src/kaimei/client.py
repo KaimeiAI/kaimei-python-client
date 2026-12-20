@@ -12,6 +12,7 @@ from ._http import (
     DEFAULT_BASE_URL,
     DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_TIMEOUT,
+    KEYED_PATIENCE,
     MAX_RETRY_WAIT,
     Transport,
 )
@@ -36,7 +37,7 @@ from .resources.sweeps import Sweeps
 if TYPE_CHECKING:
     from .logger import BackgroundLogger
 
-__version__ = "0.29.0"
+__version__ = "0.30.0"
 
 
 class Kaimei:
@@ -63,6 +64,10 @@ class Kaimei:
     whatever version its workspace is pinned to. ``api_version="2026-12-08"`` asks for another;
     ``api_version=None`` sends none, and the workspace's pinned version answers. An API before
     1.20.0 ignores it.
+
+    A POST sent with an ``Idempotency-Key`` (logging, explaining, starting an analysis) that the API is still working
+    on, or that Cloudflare stopped waiting for after 100 seconds (524), is asked for again until its answer comes, for
+    up to ``keyed_patience`` seconds (240): it is made once, however long it takes.
     """
 
     def __init__(
@@ -76,6 +81,7 @@ class Kaimei:
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         max_retry_wait: float = MAX_RETRY_WAIT,
         api_version: Optional[str] = API_VERSION,
+        keyed_patience: float = KEYED_PATIENCE,
     ) -> None:
         key = api_key if api_key is not None else os.environ.get("KAIMEI_API_KEY")
         saved: Mapping[str, Any] = {}
@@ -96,6 +102,7 @@ class Kaimei:
             connect_timeout=connect_timeout,
             max_retry_wait=max_retry_wait,
             api_version=api_version,
+            keyed_patience=keyed_patience,
         )
         #: The dated API version asked for with every request (``Kaimei-Version``), or None for the workspace's own.
         self.api_version = api_version

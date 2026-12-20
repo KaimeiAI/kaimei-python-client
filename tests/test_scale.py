@@ -93,6 +93,8 @@ def _recorder():
             assert body["layers"][1]["weight"]["$tensor"] == "dense_1.weight"
             assert "weights" not in body
             return httpx.Response(200, json={"object": "model.structure", "model_id": "mdl_big"})
+        if path == "/v1/models/mdl_big" and request.method == "GET":
+            return httpx.Response(200, json={"object": "model", "id": "mdl_big", "slug": "big", "runnable": True})
         if path == "/v1/models/mdl_big/structure/parameters/dense_1.weight" and request.method == "GET":
             assert request.url.params["format"] == "f32"
             return httpx.Response(200, content=np.arange(8, dtype="<f4").tobytes(), headers={"content-type": "application/octet-stream"})
@@ -128,7 +130,10 @@ def test_upload_registers_then_streams_tensors_then_puts_structure(client):
         ("POST", "/v1/models"),
         ("PUT", "/v1/models/mdl_big/structure/tensors/dense_1.weight"),
         ("PUT", "/v1/models/mdl_big/structure"),
+        # Read again once its weights are up: the model as it now is, not as it was registered (0.30.0).
+        ("GET", "/v1/models/mdl_big"),
     ]
+    assert model.runnable is True
     assert seen[0] == ("tensors", 0, 1) and seen[-1] == ("structure", 1, 1)
     values = kaimei.models.structure_parameter_values("mdl_big", "dense_1.weight", limit=8)
     assert values.dtype == np.float32 and values.tolist() == list(range(8))

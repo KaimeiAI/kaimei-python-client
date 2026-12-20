@@ -629,6 +629,8 @@ client.explanations.create(model="credit-risk-v3", input={...}, method="shap")
 comparison = client.explanations.compare_methods("credit-risk-v3", {...})
 comparison.agreement.sentence     # "All three put credit_score first and agree on the top three."
 comparison.agreement.rank_correlation, [(c.label, c.n_evals, c.latency_ms, c.exact) for c in comparison.costs]
+# Named by a key, it can be called again after a timeout: the explanations already made come back, uncharged
+client.explanations.compare_methods("xray-cnn", {"xray": pixels}, ["gradcam", "lime"], idempotency_key="cmp-0042")
 
 # Outcomes come back later: attach what really happened to the logged predictions
 prediction = client.predictions.create(model="credit-risk-v3", input={...}, output={"label": "approve", "probability": 0.81})
@@ -680,6 +682,7 @@ both.to_frame().sort_values("gap", ascending=False).head()  # the rows they answ
 analysis = client.analyses.create(model="credit-risk-v3", type="full")
 client.analyses.wait(analysis.id)
 insights = client.insights.list(model="credit-risk-v3")
+client.analyses.cancel(analysis.id)  # stops one still queued or running (API 1.24.0); it keeps what it stored
 
 # Walk every page
 for model in client.models.iterate():
@@ -1218,6 +1221,8 @@ representations over training (`probe_dynamics`, `probe_embeddings`).
 | `client.health()` | `/health` |
 
 Every request asks for the dated API version the client is written for, `Kaimei-Version: 2026-12-09` (`kaimei.API_VERSION`), so it is answered the same way whatever version the workspace is pinned to. `Kaimei(api_version="2026-12-08")` asks for another, and `api_version=None` lets the workspace's pinned version answer (`client.organization.api_version()` reads it, `set_api_version` moves it). `client.last_api_version` is the version the latest answer came under.
+
+A POST sent with an `Idempotency-Key` (logging, explaining, starting an analysis: the client makes one for every such call) is made once however long it takes. While the API is still working on it, a copy sent again is told to wait (409 `idempotency_key_in_use`, with `Retry-After` from API 1.24.0), and behind Cloudflare a request that takes over 100 seconds ends in a 524 while the API goes on; from 0.30.0 the client asks for the answer again in both cases, for up to `Kaimei(keyed_patience=240)` seconds, and on an API that names a dated version (1.20.0 and later) it does so from the first call on a route.
 
 Errors raise `kaimei.KaimeiError` subclasses (`AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `RateLimitError`, …) and expose `.code`, `.type`, `.status_code`, `.request_id` (quote it when asking for help), `.retry_after` (seconds the API asked you to wait, when it said) and `.api_version` (the dated version the error was given under). `PermissionError` remains an alias of `PermissionDeniedError`.
 

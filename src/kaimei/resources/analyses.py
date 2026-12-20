@@ -33,6 +33,15 @@ class Analyses(Resource):
     def retrieve(self, analysis_id: str):
         return self._get(f"/v1/analyses/{analysis_id}")
 
+    def cancel(self, analysis_id: str):
+        """Stop an analysis that is ``queued`` or ``running`` (Kaimei API 1.24.0): its ``status`` becomes ``canceled``.
+
+        A queued one never starts; a running one stops at its model's next layer or call, within a few seconds, and
+        keeps the insights it stored before then (its ``insight_ids``). One that has finished raises
+        ``APIStatusError`` (409 ``analysis_finished``); cancelling a cancelled one returns it as it is.
+        """
+        return self._post(f"/v1/analyses/{analysis_id}/cancel")
+
     def list(
         self,
         *,
@@ -57,7 +66,11 @@ class Analyses(Resource):
         timeout: float = 300.0,
         interval: float = 1.5,
     ):
-        """Poll until the analysis is ``completed`` or ``failed``."""
+        """Poll until the analysis is ``completed``, ``failed`` or ``canceled``.
+
+        On a model Kaimei runs, an analysis keeps within 15 minutes of model time (Kaimei API 1.24.0): on a large image
+        model it averages over fewer pictures, which its insights say (``payload.rows_requested``). When ``timeout``
+        passes first the analysis goes on: :meth:`cancel` stops it."""
         deadline = time.monotonic() + timeout
         latest = self.retrieve(analysis_id)
         while getattr(latest, "status", None) in {"queued", "running"}:

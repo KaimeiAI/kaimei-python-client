@@ -955,8 +955,10 @@ class Models(Resource):
                 if what == "graph":
                     raise self._needs_graphs(exc, older, file=file, only=only) from exc
                 raise self._needs_newer(exc, older, what, resolved_task, feature_list or []) from exc
+            # Typed as it is read: mypy 2.5 checks each keyword against its parameter, and ``locals()`` gives no types.
+            again: Dict[str, Any] = {**asked, "via": "native", "save_onnx": None}
             try:
-                uploaded = self.upload(**{**asked, "via": "native", "save_onnx": None})
+                uploaded = self.upload(**again)
             except StructureError as native:
                 raise StructureError(
                     f"Kaimei API {older} does not run model graphs, and this model can only be uploaded as one (API "
@@ -1037,6 +1039,14 @@ class Models(Resource):
                         UserWarning,
                         stacklevel=2,
                     )
+        if extraction.externalized or reference is not None:
+            # What the create answered is the model as it was registered: from its summary, before its tensors, its
+            # structure and its reference rows went up. Read it again, so that ``runnable``, ``explain_methods`` and the
+            # reference rows are the model's own (they read as a drawing with no rows until 0.30.0).
+            try:
+                return self.retrieve(model_ref)
+            except KaimeiError:
+                return created
         return created
 
     def _delete_quietly(self, model: str) -> bool:

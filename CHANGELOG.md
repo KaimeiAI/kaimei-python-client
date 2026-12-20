@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.30.0 — 2026-12-20
+
+For Kaimei API 1.24.0: requests on large models that take a minute or more, found uploading a VGG16 image classifier.
+Works with older APIs as 0.29.0 does; `analyses.cancel` needs 1.24.0.
+
+### Added
+
+- **`analyses.cancel(id)`** stops an analysis that is queued or running; its `status` becomes `canceled`, and it
+  keeps the insights it stored before then. `analyses.wait` returns at `canceled` as at `completed` and `failed`.
+- **`compare_methods(..., idempotency_key=...)`** names a comparison: each method's explanation is sent with
+  `<key>-<method>`, so calling it again with the same key after a timeout gets the explanations already made back,
+  uncharged, and makes only the rest.
+- **`Kaimei(keyed_patience=240)`**: how long a keyed POST may keep waiting for the server to finish it.
+
+### Fixed
+
+- **A keyed POST waits for its answer.** One that met Cloudflare's 524 (the API still working after 100 seconds, as
+  LIME on a large CNN could) was not retried, and one whose first copy was still running (409
+  `idempotency_key_in_use`) was asked for again at most three times within a few seconds, then raised. Both are now
+  asked for again, with the same key, until the answer comes (honouring `Retry-After`), for up to `keyed_patience`
+  seconds. On an API that names a dated version (1.20.0 and later), a POST to a route that has honoured keys since
+  1.10.0 is retried before that route has echoed a key. Cloudflare's 520–523 are retried as 502–504 are.
+- **`models.upload` answers the model as it is.** A model large enough to be registered from its summary first, or
+  uploaded with reference rows, came back as it was registered: drawn, not runnable, with no explanation methods
+  and no rows. It is read again once its weights, structure and rows are up.
+- **The behaviour chart of a multiclass model** is labelled "confidence (probability of the class given)", in
+  percent, as its histogram is (`payload.quantity == "confidence"`); it was labelled with the first class's
+  probability, "P(BACTERIA)". A binary model's is labelled with the class the analysis was about.
+
 ## 0.29.0 — 2026-12-13
 
 For Kaimei API 1.22.0: outcomes, performance, analyses and explanations for every task. Works with older APIs as
