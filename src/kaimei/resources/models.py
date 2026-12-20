@@ -955,8 +955,10 @@ class Models(Resource):
                 if what == "graph":
                     raise self._needs_graphs(exc, older, file=file, only=only) from exc
                 raise self._needs_newer(exc, older, what, resolved_task, feature_list or []) from exc
+            # Typed as it is read: mypy 2.5 checks each keyword against its parameter, and ``locals()`` gives no types.
+            again: Dict[str, Any] = {**asked, "via": "native", "save_onnx": None}
             try:
-                uploaded = self.upload(**{**asked, "via": "native", "save_onnx": None})
+                uploaded = self.upload(**again)
             except StructureError as native:
                 raise StructureError(
                     f"Kaimei API {older} does not run model graphs, and this model can only be uploaded as one (API "
