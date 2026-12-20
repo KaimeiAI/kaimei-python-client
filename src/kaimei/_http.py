@@ -25,7 +25,29 @@ DEFAULT_CONNECT_TIMEOUT = 10.0
 MAX_RETRY_AFTER = 30.0
 #: The most one call spends waiting between its attempts in all, whatever ``max_retries`` allows.
 MAX_RETRY_WAIT = 60.0
-RETRYABLE_STATUS: Set[int] = {429, 502, 503, 504}
+#: 502–504, and Cloudflare's 520–523: the request did not reach the API, or the API's answer did not come back.
+RETRYABLE_STATUS: Set[int] = {429, 502, 503, 504, 520, 521, 522, 523}
+#: Cloudflare stopped waiting after 100 seconds while the API still worked on the request: a keyed POST is sent again,
+#: and gets its answer (or waits for it) instead of being applied twice. Anything else is not retried on it.
+PROXY_TIMEOUT = 524
+#: How long one keyed POST may keep waiting for the server to finish it (it answers 409 ``idempotency_key_in_use``,
+#: or the proxy gives up with 524 meanwhile), in seconds, counting each try's own time: an explanation of a large model
+#: can take a minute or two, and the API stops a request's model at 90 seconds (Kaimei API 1.24.0).
+KEYED_PATIENCE = 240.0
+#: Seconds between asks for the answer to a keyed POST still being handled, when the API doesn't say (Retry-After).
+STILL_HANDLED_WAIT = 2.0
+#: The POSTs this client sends with an Idempotency-Key. Each has honoured the key since Kaimei API 1.10.0, so on a
+#: server that names a dated version (1.20.0 and later) they are retried before an answer on that route has echoed it.
+KEYED_ROUTES = frozenset(
+    {
+        "/v1/analyses",
+        "/v1/explanations",
+        "/v1/explanations/batch",
+        "/v1/predictions",
+        "/v1/predictions/actuals",
+        "/v1/predictions/batch",
+    }
+)
 IDEMPOTENT_METHODS = {"GET", "HEAD", "OPTIONS"}
 #: Failures that happen before a request reaches the server, so any method can be retried.
 NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
@@ -55,11 +77,13 @@ class Transport:
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         max_retry_wait: float = MAX_RETRY_WAIT,
         api_version: Optional[str] = API_VERSION,
+        keyed_patience: float = KEYED_PATIENCE,
     ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.max_retries = max(0, int(max_retries))
         self.max_retry_wait = max(0.0, float(max_retry_wait))
+        self.keyed_patience = max(0.0, float(keyed_patience))
         if not isinstance(timeout, httpx.Timeout):
             # The read stays as long as asked (an analysis, a large upload); opening the connection does not.
             timeout = httpx.Timeout(float(timeout), connect=min(float(connect_timeout), float(timeout)))
@@ -100,7 +124,9 @@ class Transport:
         """Send one request. ``content`` uploads raw bytes; ``raw`` returns the response bytes.
 
         With ``idempotency_key``, a POST is sent with that key, and once this server has shown it honours keys, a
-        POST that timed out or met a 502, 503 or 504 is sent again with it: the server applies it once.
+        POST that timed out or met a 502, 503, 504 or 520–523 is sent again with it: the server applies it once. One
+        the server is still working on (409 ``idempotency_key_in_use``, or Cloudflare's 524 after 100 seconds) is
+        asked for again until its answer comes, for up to ``keyed_patience`` seconds.
         """
         query = _clean_params(params)
         url = path if path.startswith("http") else path
@@ -115,9 +141,12 @@ class Transport:
             headers = {**(headers or {}), "Accept": "application/octet-stream"}
         if idempotency_key:
             headers = {**(headers or {}), IDEMPOTENCY_HEADER: idempotency_key}
-        last_error: Optional[Exception] = None
         waited = 0.0
-        for attempt in range(self.max_retries + 1):
+        #: Seconds spent waiting for a keyed POST the server is still handling, its tries included.
+        held = 0.0
+        attempt = 0
+        while True:
+            started = time.monotonic()
             try:
                 response = self._client.request(
                     verb,
@@ -127,7 +156,6 @@ class Transport:
                     headers=headers,
                 )
             except httpx.HTTPError as exc:
-                last_error = exc
                 # A POST that timed out may still be running on the server; sending it again would
                 # apply it twice (a batch of predictions logged four times). Retry only requests that
                 # are safe to repeat, that never reached the server, or that carry a key the server honours.
@@ -141,6 +169,7 @@ class Transport:
                     raise APIConnectionError(f"Could not reach Kaimei at {self.base_url}: {exc}") from exc
                 time.sleep(delay)
                 waited += delay
+                attempt += 1
                 continue
 
             self.answered_version = response.headers.get(VERSION_HEADER) or self.answered_version
@@ -152,15 +181,22 @@ class Transport:
                 return _empty_or_decode(response)
             if 200 <= response.status_code < 300:
                 return _empty_or_decode(response)
-            if _should_retry(verb, response, self._keyed(idempotency_key, path)) and attempt < self.max_retries:
+            keyed = self._keyed(idempotency_key, path)
+            if keyed and _still_handled(response):
+                # The first copy is still running (or the proxy stopped waiting for it): its answer comes to a later try.
+                wait = _handled_delay(response)
+                held += (time.monotonic() - started) + wait
+                if held <= self.keyed_patience:
+                    time.sleep(wait)
+                    continue
+            elif _should_retry(verb, response, keyed) and attempt < self.max_retries:
                 pause = _retry_delay(response, attempt)
                 if pause is not None and waited + pause <= self.max_retry_wait:
                     time.sleep(pause)
                     waited += pause
+                    attempt += 1
                     continue
             raise error_from_response(response.status_code, _decode(response), response.headers)
-
-        raise APIConnectionError(f"Could not reach Kaimei at {self.base_url}: {last_error}")
 
     @property
     def keys_honoured(self) -> bool:
@@ -168,7 +204,11 @@ class Transport:
         return bool(self.keys_honoured_on)
 
     def _keyed(self, idempotency_key: Optional[str], path: str) -> bool:
-        return bool(idempotency_key) and path in self.keys_honoured_on
+        """Whether a POST with ``idempotency_key`` may be sent again: this server has echoed a key on ``path``, or it
+        names a dated version (Kaimei API 1.20.0 and later), and ``path`` has honoured keys since before then."""
+        if not idempotency_key:
+            return False
+        return path in self.keys_honoured_on or (self.answered_version is not None and path in KEYED_ROUTES)
 
 
 def encode_json(body: Any) -> bytes:
@@ -241,10 +281,30 @@ def _should_retry(method: str, response: httpx.Response, keyed: bool = False) ->
     status_code = response.status_code
     if status_code == 429:
         return True
-    if keyed and status_code == 409:
-        # The first copy of this keyed request is still being handled: its answer comes to a later try.
-        return _error_code(response) == "idempotency_key_in_use"
+    if keyed and _still_handled(response):
+        return True
     return (method in IDEMPOTENT_METHODS or keyed) and status_code in RETRYABLE_STATUS
+
+
+def _still_handled(response: httpx.Response) -> bool:
+    """Whether the server is still working on the first copy of a keyed request: it says so (409
+    ``idempotency_key_in_use``), or Cloudflare stopped waiting for it (524) while it went on."""
+    if response.status_code == PROXY_TIMEOUT:
+        return True
+    return response.status_code == 409 and _error_code(response) == "idempotency_key_in_use"
+
+
+def _handled_delay(response: httpx.Response) -> float:
+    """Seconds before asking again for a keyed request's answer: as the API asks (Kaimei API 1.24.0 asks for 5), or
+    :data:`STILL_HANDLED_WAIT`. After a 524 the answer may already be stored, so the next try goes soon."""
+    if response.status_code == PROXY_TIMEOUT:
+        return random.uniform(0.5, 1.5)
+    header = response.headers.get("Retry-After")
+    try:
+        asked = min(max(float(header), 0.0), MAX_RETRY_AFTER) if header else STILL_HANDLED_WAIT
+    except ValueError:
+        asked = STILL_HANDLED_WAIT
+    return asked + random.uniform(0.0, 0.5)
 
 
 def _error_code(response: httpx.Response) -> Optional[str]:

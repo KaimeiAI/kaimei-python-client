@@ -545,8 +545,8 @@ def _plot_behavior(insight: Any, *, model: Any, max_items: int, ice: bool) -> An
     if not counts or len(edges) != len(counts) + 1:
         return _message(insight, "No histogram in this insight.")
     threshold = payload.get("threshold")
-    output = _model_output_name(model)
-    probability = threshold is not None
+    output = _behavior_axis(payload, model)
+    probability = threshold is not None or payload.get("quantity") == "confidence"
     fig, ax = _figure(plot_height=2.6, title=_clean(_get(insight, "title")),
                       subtitle=_clean(_get(insight, "summary")), label_width=0.7, right=0.35)
     balance = payload.get("class_balance") or {}
@@ -577,6 +577,21 @@ def _plot_behavior(insight: Any, *, model: Any, max_items: int, ice: bool) -> An
     ax.set_xlabel(output, color=_MUTED, fontsize=9)
     ax.set_ylabel("rows", color=_MUTED, fontsize=9)
     return fig
+
+
+def _behavior_axis(payload: Mapping[str, Any], model: Any) -> str:
+    """What a behaviour histogram counts, as its payload says: a multiclass model's confidence in the class each row was
+    given (``quantity: "confidence"``), a readout, the probability of the class the analysis was about, or the model's
+    output. A multiclass histogram was labelled with the first class's probability, "P(BACTERIA)", which it is not."""
+    if payload.get("quantity") == "confidence":
+        return "confidence (probability of the class given)"
+    readout = payload.get("readout")
+    if isinstance(readout, Mapping) and readout.get("label"):
+        return str(readout["label"])
+    target = payload.get("target_label")
+    if target is not None and payload.get("threshold") is not None:
+        return f"P({target})"
+    return _model_output_name(model)
 
 
 def _plot_drift(insight: Any, *, model: Any, max_items: int, ice: bool) -> Any:

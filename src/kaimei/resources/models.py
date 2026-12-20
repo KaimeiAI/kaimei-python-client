@@ -1037,6 +1037,14 @@ class Models(Resource):
                         UserWarning,
                         stacklevel=2,
                     )
+        if extraction.externalized or reference is not None:
+            # What the create answered is the model as it was registered: from its summary, before its tensors, its
+            # structure and its reference rows went up. Read it again, so that ``runnable``, ``explain_methods`` and the
+            # reference rows are the model's own (they read as a drawing with no rows until 0.30.0).
+            try:
+                return self.retrieve(model_ref)
+            except KaimeiError:
+                return created
         return created
 
     def _delete_quietly(self, model: str) -> bool:

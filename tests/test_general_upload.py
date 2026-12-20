@@ -93,6 +93,10 @@ def test_a_graph_uploads_its_tensors_in_their_own_types_then_its_structure(clien
     structure = api.put("/v1/models/mdl_g/structure").mock(return_value=httpx.Response(200, json={"object": "model.structure"}))
     api.get("/v1/models/mdl_g/structure").mock(return_value=httpx.Response(200, json={"object": "model.structure", "runnable": True, "summary": ""}))
     reference = api.put("/v1/models/mdl_g/reference-data").mock(return_value=httpx.Response(200, json={"object": "reference_data", "rows": 3}))
+    # Read again at the end: the model with its weights, structure and rows (0.30.0).
+    reread = api.get("/v1/models/mdl_g").mock(
+        return_value=httpx.Response(200, json={"object": "model", "id": "mdl_g", "slug": "g", "explain_methods": ["shap"]})
+    )
     stages = []
     model = client.models.upload(
         object(),
@@ -108,7 +112,7 @@ def test_a_graph_uploads_its_tensors_in_their_own_types_then_its_structure(clien
         via="onnx",
         progress=lambda stage, done, total: stages.append((stage, done, total)),
     )
-    assert model.id == "mdl_g"
+    assert model.id == "mdl_g" and model.explain_methods == ["shap"] and reread.called
     assert seen["via"] == "onnx" and seen["sample"] == [[0.0, 0.0]] and seen["output"] == 0 and seen["labels"] == ["a", "b"]
     assert seen["inputs"] == {"x": {"features": ["age", "income"]}} and seen["tokenizer"] is None
     assert seen["check_rows"] == [[31, 52000.0], [44, 61000.0], [27, 39000.0]]
@@ -230,6 +234,7 @@ def test_a_picture_model_keeps_reference_pictures_and_its_pixel_units(client, ap
     create = api.post("/v1/models").mock(side_effect=created)
     api.get("/v1/models/mdl_g/structure").mock(return_value=httpx.Response(200, json={"runnable": True, "summary": ""}))
     reference = api.put("/v1/models/mdl_g/reference-data").mock(return_value=httpx.Response(200, json={}))
+    api.get("/v1/models/mdl_g").mock(return_value=httpx.Response(200, json={"object": "model", "id": "mdl_g"}))
     batch = RNG.random((2, 3, 4, 5))  # channels first, as PyTorch has them
     client.models.upload(object(), name="Photos", X=batch, value_range=[0, 255])
     body = json.loads(create.calls.last.request.content)

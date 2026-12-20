@@ -87,6 +87,7 @@ class Explanations(Resource):
         prediction_id: Optional[str] = None,
         options: Optional[Mapping[str, Any]] = None,
         top: int = 5,
+        idempotency_key: Optional[str] = None,
     ) -> APIObject:
         """Explain one input with several methods, and say how far they agree.
 
@@ -104,6 +105,11 @@ class Explanations(Resource):
         - ``rows``: one per input any method ranks in its top ``top``, by mean rank, with each method's
           attribution and rank (``pandas.DataFrame(comparison.to_dict()["rows"])`` is the table);
         - ``costs``: each method's ``n_evals``, ``latency_ms`` and whether it is ``exact``, with how in ``detail``.
+
+        ``idempotency_key`` names the comparison: each method's explanation is sent with ``<key>-<method>``. Called
+        again with the same key after one method failed or timed out (LIME on a large image model can take a minute),
+        the explanations already made come back at once, uncharged, and only the rest are made. Each call already
+        waits for an explanation the server is still making (409, or Cloudflare's 524) rather than making it twice.
         """
         from .._methods import comparable, summarize
 
@@ -117,7 +123,14 @@ class Explanations(Resource):
             raise ValueError(f"Comparing methods needs at least two, and model {model} has {methods}.")
         shared = {"log_prediction": False, **dict(options or {})}
         explanations = [
-            self.create(model=model, input=input, prediction_id=prediction_id, method=method, options=shared).to_dict()
+            self.create(
+                model=model,
+                input=input,
+                prediction_id=prediction_id,
+                method=method,
+                options=shared,
+                idempotency_key=_method_key(idempotency_key, method),
+            ).to_dict()
             for method in methods
         ]
         return wrap(
@@ -170,6 +183,14 @@ class Explanations(Resource):
     def iterate(self, **params: Any) -> Iterator[Any]:
         params.pop("offset", None)
         return self._iter("/v1/explanations", params)
+
+
+def _method_key(key: Optional[str], method: str) -> Optional[str]:
+    """One method's key in a comparison named ``key``: within the API's 255 characters, and the same every call."""
+    if not key:
+        return None
+    suffix = f"-{method}"
+    return f"{str(key)[: 255 - len(suffix)]}{suffix}"
 
 
 def _with_readout(options: Optional[Mapping[str, Any]], readout: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
